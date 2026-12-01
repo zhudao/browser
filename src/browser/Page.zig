@@ -33,6 +33,7 @@ const properties = @import("css/properties.zig");
 
 const Blob = @import("webapi/Blob.zig");
 const FileList = @import("webapi/FileList.zig");
+const StreamConsumer = @import("webapi/net/body_consume.zig").StreamConsumer;
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
@@ -84,6 +85,11 @@ style_version: usize = 0,
 
 // The next Element._style_slot to hand out.
 next_style_slot: u32 = 1,
+
+// The slots of elements that left their document (see
+// StyleManager.releaseSlot), handed out again before next_style_slot grows:
+// the records are indexed by slot and never shrink.
+free_style_slots: std.ArrayList(u32) = .empty,
 
 // Monotonic creation counter for BroadcastChannels in this Page. A postMessage
 // captures the current value so delivery targets only channels that existed
@@ -176,6 +182,9 @@ origins: std.StringHashMapUnmanaged(*js.Origin) = .empty,
 blob_urls: Blob.UrlMap = .empty,
 
 _file_lists: std.ArrayList(*FileList) = .empty,
+
+// Stream bodies still being read by text(), json() and the like.
+_body_reads: std.DoublyLinkedList = .{},
 
 // Identity tracking for the main world. All main-world contexts in this Page
 // share this, ensuring object identity works across same-origin frames.
@@ -392,6 +401,8 @@ pub fn deinit(self: *Page) void {
         }
     }
     self._file_lists = .empty;
+
+    StreamConsumer.releasePending(self);
 
     const session = self.session;
     lp.metrics.js_heap_size_bytes.observe(session.browser.env.isolate.getHeapStatistics().total_physical_size);

@@ -1727,6 +1727,13 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
         }, .explicit = true };
     }
 
+    // An empty box, which a size-contained one is whatever it holds
+    if (self.ownerFrame(frame)) |owner| {
+        const kind = owner._style_manager.sizeContainment(self);
+        if (kind == .size or (axis == .width and kind == .inline_size)) {
+            return .{ .value = 0 };
+        }
+    }
     return .{ .value = 5.0 };
 }
 
@@ -2151,7 +2158,7 @@ pub const LineCursor = struct {
         }
         var cursor: LineCursor = .init(parent, mode, frame);
         const x = cursor.offsetOf(node, owner);
-        style_manager.setLineResume(parent, cursor);
+        style_manager.setLineResume(parent, &cursor);
         return x;
     }
 
