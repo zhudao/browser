@@ -317,9 +317,11 @@ fn attachToTarget(cmd: *CDP.Command) !void {
 
 fn attachToBrowserTarget(cmd: *CDP.Command) !void {
     const cdp = cmd.cdp;
-    // Browser-target sessions are independent from page-target sessions and
-    // can be created before a browser context exists.
-    const session_id = cdp.browser_session_id orelse cdp.browser_session_id_gen.next();
+    // As in Chrome, each call opens a session of its own. Browser-target
+    // sessions are independent from page-target sessions and can be created
+    // before a browser context exists.
+    const session_id = try cdp.browser_session_arena.allocator().dupe(u8, cdp.browser_session_id_gen.next());
+    try cdp.browser_sessions.put(cdp.allocator, session_id, {});
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session_id,
@@ -332,8 +334,6 @@ fn attachToBrowserTarget(cmd: *CDP.Command) !void {
             .browserContextId = null,
         },
     }, .{});
-
-    cdp.browser_session_id = session_id;
 
     return cmd.sendResult(.{ .sessionId = session_id }, .{});
 }
@@ -387,6 +387,16 @@ fn getTargetInfo(cmd: *CDP.Command) !void {
         return cmd.sendResult(.{ .targetInfo = targetInfo(target).? }, .{});
     }
 
+    // Like Chrome, describe the target of the session the command came
+    // through. Clients such as Playwright's CDPSession find their page this way.
+    if (cmd.browser_context) |bc| {
+        if (cmd.routing_session_id) |session_id| {
+            if (bc.attached_sessions.get(session_id)) |attached| {
+                return cmd.sendResult(.{ .targetInfo = targetInfo(attached.target).? }, .{});
+            }
+        }
+    }
+
     return cmd.sendResult(.{
         .targetInfo = TargetInfo{
             .targetId = "TID-STARTUP",
@@ -431,6 +441,21 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         targetId: ?[]const u8 = null,
     };
     const params = (try cmd.params(Params)) orelse Params{};
+
+    // A browser session detaches alone: the other sessions keep working.
+    if (params.sessionId) |session_id| {
+        if (cmd.cdp.browser_sessions.swapRemove(session_id)) {
+            if (cmd.browser_context) |bc| {
+                for (bc.targets.items) |target| {
+                    target.fetchDisableForSession(session_id);
+                }
+            }
+            try cmd.sendEvent("Target.detachedFromTarget", .{
+                .sessionId = session_id,
+            }, .{});
+            return cmd.sendResult(null, .{});
+        }
+    }
 
     const bc = cmd.browser_context orelse {
         return cmd.sendResult(null, .{});
@@ -932,6 +957,83 @@ test "cdp.target: attachToBrowserTarget then createTarget" {
     }
 }
 
+// Playwright attaches one browser session for context.newCDPSession and one
+// more per browser.newBrowserCDPSession, then detaches each on its own. As in
+// Chrome, every Target.attachToBrowserTarget opens a session of its own.
+test "cdp.target: each attachToBrowserTarget opens its own session" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{
+        .id = "BID-9",
+        .session_id = "SID-PRIMARY",
+        .target_id = "TID-000000000B".*,
+    });
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 1 });
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "Target.attachToTarget",
+        .sessionId = "BSID-1",
+        .params = .{ .targetId = "TID-000000000B" },
+    });
+    try ctx.expectSentEvent("Target.attachedToTarget", .{ .targetInfo = .{ .targetId = "TID-000000000B" } }, .{ .session_id = "BSID-1" });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Target.attachToBrowserTarget" });
+    try ctx.expectSentResult(.{ .sessionId = "BSID-2" }, .{ .id = 3 });
+
+    // each session answers on its own id
+    try ctx.processMessage(.{ .id = 4, .method = "Target.getBrowserContexts", .sessionId = "BSID-1" });
+    try ctx.expectSentResult(.{ .browserContextIds = &.{"BID-9"} }, .{ .id = 4, .session_id = "BSID-1" });
+    try ctx.processMessage(.{ .id = 5, .method = "Target.getBrowserContexts", .sessionId = "BSID-2" });
+    try ctx.expectSentResult(.{ .browserContextIds = &.{"BID-9"} }, .{ .id = 5, .session_id = "BSID-2" });
+
+    // detaching one leaves the other attached
+    try ctx.processMessage(.{ .id = 6, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-2" } });
+    try ctx.expectSentEvent("Target.detachedFromTarget", .{ .sessionId = "BSID-2" }, .{});
+    try ctx.expectSentResult(null, .{ .id = 6 });
+
+    try ctx.processMessage(.{ .id = 7, .method = "Target.getBrowserContexts", .sessionId = "BSID-2" });
+    try ctx.expectSentError(-32001, "Unknown sessionId", .{ .id = 7 });
+    try ctx.processMessage(.{ .id = 8, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-2" } });
+    try ctx.expectSentError(-31998, "UnknownSessionId", .{ .id = 8 });
+
+    try ctx.processMessage(.{ .id = 9, .method = "Target.getBrowserContexts", .sessionId = "BSID-1" });
+    try ctx.expectSentResult(.{ .browserContextIds = &.{"BID-9"} }, .{ .id = 9, .session_id = "BSID-1" });
+    try ctx.processMessage(.{
+        .id = 10,
+        .method = "Target.attachToTarget",
+        .sessionId = "BSID-1",
+        .params = .{ .targetId = "TID-000000000B" },
+    });
+    try ctx.expectSentResult(.{ .sessionId = "SID-2" }, .{ .id = 10, .session_id = "BSID-1" });
+}
+
+test "cdp.target: detaching a browser session disables its Fetch" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{
+        .id = "BID-9",
+        .session_id = "SID-PRIMARY",
+        .target_id = "TID-000000000B".*,
+    });
+    const target = bc.targets.items[0];
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 3, .method = "Fetch.enable", .sessionId = "BSID-1" });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "BSID-1" });
+    try testing.expectEqualSlices(u8, "BSID-1", target.fetch_session_id.?);
+
+    // another browser session's detach leaves it enabled
+    try ctx.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-2" } });
+    try testing.expectEqualSlices(u8, "BSID-1", target.fetch_session_id.?);
+
+    try ctx.processMessage(.{ .id = 5, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    try testing.expectEqual(null, target.fetch_session_id);
+}
+
 test "cdp.target: closeTarget" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -1086,6 +1188,31 @@ test "cdp.target: getTargetInfo" {
             },
         }, .{ .id = 11 });
     }
+}
+
+test "cdp.target: getTargetInfo without targetId describes the session's target" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const targets = try createTargets(&ctx, 2);
+    for (targets, 0..) |target, i| {
+        try ctx.processMessage(.{ .id = 10 + i, .method = "Target.getTargetInfo", .sessionId = target.session_id.? });
+        try ctx.expectSentResult(.{ .targetInfo = .{ .targetId = target.target_id.?, .type = "page" } }, .{ .id = 10 + i, .session_id = target.session_id.? });
+    }
+
+    // Playwright's newCDPSession(page) attaches through its browser session.
+    const page = targets[1];
+    try ctx.processMessage(.{ .id = 20, .method = "Target.attachToBrowserTarget" });
+    try ctx.processMessage(.{ .id = 21, .method = "Target.attachToTarget", .sessionId = "BSID-1", .params = .{ .targetId = page.target_id.?, .flatten = true } });
+    const session_id = (try sentResult(&ctx, 21)).?.object.get("sessionId").?.string;
+    try ctx.processMessage(.{ .id = 22, .method = "Target.getTargetInfo", .sessionId = session_id });
+    try ctx.expectSentResult(.{ .targetInfo = .{ .targetId = page.target_id.?, .type = "page" } }, .{ .id = 22, .session_id = session_id });
+
+    // The browser connection and the browser session describe the browser.
+    try ctx.processMessage(.{ .id = 23, .method = "Target.getTargetInfo" });
+    try ctx.expectSentResult(.{ .targetInfo = .{ .type = "browser" } }, .{ .id = 23 });
+    try ctx.processMessage(.{ .id = 24, .method = "Target.getTargetInfo", .sessionId = "BSID-1" });
+    try ctx.expectSentResult(.{ .targetInfo = .{ .type = "browser" } }, .{ .id = 24, .session_id = "BSID-1" });
 }
 
 test "cdp.target: issue#474: attach to just created target" {

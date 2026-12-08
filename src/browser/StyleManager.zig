@@ -31,7 +31,9 @@ const MediaQuery = @import("css/MediaQuery.zig");
 const ContainerQuery = @import("css/ContainerQuery.zig");
 const supports = @import("css/supports.zig");
 const Animation = @import("css/Animation.zig");
+const grammar = @import("css/grammar.zig");
 const properties = @import("css/properties.zig");
+const shorthands = @import("css/shorthands.zig");
 const DeclarationBlock = @import("css/DeclarationBlock.zig");
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
@@ -444,6 +446,7 @@ fn Records(comptime T: type) type {
 }
 
 pub fn deinit(self: *StyleManager) void {
+    self.cascade.kept.deinit();
     self.arena.release();
 }
 
@@ -1082,6 +1085,7 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
 const always_read = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
     .{"class"}, .{"id"},      .{"style"}, .{"hidden"}, .{"type"},
     .{"open"},  .{"popover"}, .{"width"}, .{"height"}, .{"font-size"},
+    .{"size"}, .{"cols"}, .{"rows"}, // all 3 are used for a control's natural size
 });
 
 /// When an attribute changes, we only want to invalidate the caches if we care
@@ -3822,7 +3826,7 @@ fn rebuild(self: *StyleManager) !void {
     self.var_reach = .empty;
     self.var_blocks = .empty;
     self.animation_rules = .initFill(.{});
-    self.cascade = .{};
+    self.cascade = .{ .kept = self.cascade.kept };
     self.keyframes = .empty;
     self.container_rules = .empty;
     self.current_container = 0;
@@ -4775,7 +4779,9 @@ pub fn wrapsOwnText(self: *StyleManager, el: *Element) bool {
 }
 
 /// How el lays its children out (see layout.Flow).
-pub fn childFlow(self: *StyleManager, el: *Element) ChildFlow {
+// Inline: Flow.of and contentWidth read it for every box, and LLVM stops
+// inlining it once contentsFlow is called from it (flex +0.4%)
+pub inline fn childFlow(self: *StyleManager, el: *Element) ChildFlow {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .block;
     const vis = self.visibilityProps(el);
@@ -4786,8 +4792,23 @@ pub fn childFlow(self: *StyleManager, el: *Element) ChildFlow {
             .row => .row,
             .wrap => .grid,
         },
-        else => if (vis.box == .table_row) .row else .block,
+        else => switch (vis.box) {
+            .table_row => .row,
+            .contents => self.contentsFlow(el),
+            else => .block,
+        },
     };
+}
+
+// A display: contents element's ChildFlow, from its box parent's. A wrapping
+// row's line is walked from the row's own children
+noinline fn contentsFlow(self: *StyleManager, el: *Element) ChildFlow {
+    const parent = self.boxParent(el) orelse return .block;
+    const vis = self.visibilityProps(parent);
+    if (vis.display == .flex and vis.flex_column == false and vis.flex_wrap == false) {
+        return .row;
+    }
+    return .block;
 }
 
 const GridFlow = enum {
@@ -6571,7 +6592,7 @@ fn addStoredRule(self: *StyleManager, entry: *const RuleStore.Entry, selector_te
         return false;
     }
     if (self.frame._session.experimental_features.computedstyle) {
-        try self.cascade.addRule(self.arena.allocator(), selector_text, &entry._block, if (layer == NO_LAYER) null else layer, self.current_container);
+        try self.cascade.addRule(self, selector_text, &entry._block, if (layer == NO_LAYER) null else layer, self.current_container);
     }
     const folded = extractDeclared(Declarations, &entry._block, self.frame);
     const lazy = try self.extractLazyDeclarations(&entry._block);
@@ -10267,17 +10288,25 @@ pub fn cascadedValue(self: *StyleManager, allocator: Allocator, el: *Element, id
     }
     self.assertOwns(el);
     self.rebuildIfDirty() catch return null;
-    const value = self.cascade.declared(el, id, self) orelse return null;
-    if (Var.in(value) == false) {
-        return value;
+    const declared = self.cascade.declared(el, id, self) orelse return null;
+    if (declared.shorthand == null and Var.in(declared.value) == false) {
+        return declared.value;
     }
     var buf: Var.Buffer = undefined;
     var out: Var.Out = .{ .buf = &buf };
     // No memo keeps the result: the variables it reads reach nothing
-    if (self.expandVars(el, .empty, value, &out, 0) == false) {
+    if (self.expandVars(el, .empty, declared.value, &out, 0) == false) {
         return Var.invalid;
     }
-    return allocator.dupe(u8, std.mem.trim(u8, buf[0..out.len], &std.ascii.whitespace)) catch null;
+    const expanded = std.mem.trim(u8, buf[0..out.len], &std.ascii.whitespace);
+    // Invalid once substituted, the declaration still wins: as `unset`
+    const value = if (declared.shorthand) |shorthand|
+        shorthands.longhand(shorthand, id, expanded) orelse return Var.invalid
+    else if (grammar.accepts(id, expanded))
+        expanded
+    else
+        return Var.invalid;
+    return allocator.dupe(u8, value) catch null;
 }
 
 // Folds the one declaration the way the inline style is folded for layout, so
