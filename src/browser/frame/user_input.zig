@@ -1687,10 +1687,13 @@ pub fn triggerKeyUp(frame: *Frame, keyup: *KeyboardEvent) !void {
     try frame._event_manager.dispatch(element.asEventTarget(), keyup.asEvent());
 }
 
-/// Where a key event goes: `document.activeElement`, so with nothing focused
-/// a key still fires on <body> and Tab's focus navigation can run.
+/// Where a key event goes: the focused element, inside a shadow tree too
+/// (`document.activeElement` would give its host). With nothing focused it
+/// falls back to `activeElement`, so a key still fires on <body> and Tab's
+/// focus navigation can run.
 pub fn focusedElement(frame: *Frame) ?*Element {
-    return frame.window._document.getActiveElement();
+    const document = frame.window._document;
+    return document.getFocusedElement() orelse document.getActiveElement();
 }
 
 /// The frame keyboard input goes to. Starting from `frame`, descend while the
@@ -1994,8 +1997,8 @@ fn breakInEditingHost(frame: *Frame, target: *Element, line_break: bool) !void {
 }
 
 /// Ctrl+A and execCommand("selectAll"). The focused text control selects its
-/// value; otherwise the selection spans the editing host holding it, or the
-/// body. A canceled selectstart leaves the selection alone.
+/// value; otherwise the selection spans the editing host holding it (with no
+/// selection, the focused one), or the body. A canceled selectstart leaves the selection alone.
 pub fn selectAll(frame: *Frame) !void {
     const doc = frame.document;
     const target: union(enum) {
@@ -2018,6 +2021,12 @@ pub fn selectAll(frame: *Frame) !void {
             const anchor = doc._selection.getAnchorNode() orelse range.asAbstractRange().getStartContainer();
             const host = editingHostOf(anchor) orelse editingHostOf(range.asAbstractRange().getStartContainer());
             if (host) |h| {
+                break :blk .{ .root = h };
+            }
+        } else if (doc._active_element) |el| {
+            // Chrome 159 (SelectAllInFocusedEditingHost): with no selection,
+            // the focused editing host is selected rather than the body.
+            if (editingHostOf(el.asNode())) |h| {
                 break :blk .{ .root = h };
             }
         }
