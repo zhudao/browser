@@ -184,7 +184,9 @@ fn getParent(self: *Window, frame: *Frame) ?Access {
     if (target.parent) |p| {
         return Access.init(frame.window, p.window);
     }
-    return .{ .window = self };
+    // A top-level window is its own parent. Seen from another origin it is
+    // the same cross-origin view as `top`, not the window itself.
+    return Access.init(frame.window, self);
 }
 
 pub fn getDocument(self: *Window) *Document {
@@ -601,7 +603,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
     // common probes
     const pseudo = Element.PseudoElement.parse(pseudo_element orelse "");
     const page = frame.page;
-    const gop = try page.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
+    const gop = try page.state.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
     if (!gop.found_existing) {
         if (pseudo == .other) {
             log.debug(.not_implemented, "window.GetComputedStyle", .{ .pseudo_element = pseudo_element.? });

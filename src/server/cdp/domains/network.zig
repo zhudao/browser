@@ -495,7 +495,7 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
     // It's possible that the request failed because we aborted when the client
     // sent Target.closeTarget. In that case, the target's sessions are detached
     // already, and we can skip sending these messages to the client.
-    if (!target.networkEnabled()) {
+    if (!target.enabled(.network)) {
         return;
     }
 
@@ -507,7 +507,7 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
     const canceled = msg.err == error.TransferCanceled;
 
     // We're missing a bunch of fields, but, for now, this seems like enough
-    try target.sendNetworkEvent("Network.loadingFailed", .{
+    target.emit(.network, "Network.loadingFailed", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.timestamp(.boot),
         // Seems to be what chrome answers with. I assume it depends on the type of error?
@@ -532,7 +532,7 @@ pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notif
     }
 
     // We're missing a bunch of fields, but, for now, this eems like enough
-    try target.sendNetworkEvent("Network.requestWillBeSent", .{
+    target.emit(.network, "Network.requestWillBeSent", .{
         .frameId = &id.toFrameId(frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
@@ -556,7 +556,7 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const
     const req = &transfer.req;
 
     // We're missing a bunch of fields, but, for now, this seems like enough
-    try target.sendNetworkEvent("Network.responseReceived", .{
+    target.emit(.network, "Network.responseReceived", .{
         .frameId = &id.toFrameId(req.document_frame_id orelse req.frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
@@ -568,7 +568,7 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const
 }
 
 pub fn httpRequestDone(target: *CDP.Target, msg: *const Notification.RequestDone) !void {
-    try target.sendNetworkEvent("Network.loadingFinished", .{
+    target.emit(.network, "Network.loadingFinished", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.timestamp(.boot),
         .encodedDataLength = msg.encoded_data_length,
@@ -578,7 +578,7 @@ pub fn httpRequestDone(target: *CDP.Target, msg: *const Notification.RequestDone
 pub fn httpServedFromCache(target: *CDP.Target, msg: *const Notification.RequestServedFromCache) !void {
     const transfer = msg.transfer;
 
-    try target.sendNetworkEvent("Network.requestServedFromCache", .{
+    target.emit(.network, "Network.requestServedFromCache", .{
         .requestId = &id.toRequestId(transfer),
     });
 }
@@ -2134,7 +2134,7 @@ test "cdp.Network: worker requests emit network events" {
     _ = try cdp.createBrowserContext();
     var bc = &cdp.browser_context.?;
     bc.id = "BID-NW";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-NW");
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-NW", &bc.cdp.link);
     (try testing.firstTarget(bc)).target_id = "TID-NW-0000000".*;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
@@ -2192,7 +2192,7 @@ test "cdp.Network: events go to each session that enabled Network" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .session_id = "SID-NS", .url = "cdp/dom1.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
 
     // Only the second session enables Network.
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-AUX" });
@@ -2229,7 +2229,7 @@ test "cdp.Network: a session that never enabled Network gets no events" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .session_id = "SID-NS", .url = "cdp/dom1.html" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-AUX" });
     try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
