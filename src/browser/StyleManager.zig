@@ -20,7 +20,6 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const Frame = @import("Frame.zig");
-const Viewport = @import("Viewport.zig");
 const text_measure = @import("text_measure.zig");
 
 const image = @import("css/image.zig");
@@ -38,7 +37,6 @@ const shorthands = @import("css/shorthands.zig");
 const DeclarationBlock = @import("css/DeclarationBlock.zig");
 const Node = @import("webapi/Node.zig");
 const ShadowRoot = @import("webapi/ShadowRoot.zig");
-const StyleSheetList = @import("webapi/css/StyleSheetList.zig");
 const Element = @import("webapi/Element.zig");
 const TreeWalker = @import("webapi/TreeWalker.zig");
 const popover = @import("webapi/element/popover.zig");
@@ -306,17 +304,17 @@ fn claimSlot(self: *StyleManager, el: *Element) ?u32 {
         return el._style_slot;
     }
     const page = self.frame.page;
-    if (page.state.free_style_slots.pop()) |index| {
+    if (page.group.free_style_slots.pop()) |index| {
         el._style_slot = index;
         return index;
     }
-    if (page.state.next_style_slot == std.math.maxInt(u32)) {
+    if (page.group.next_style_slot == std.math.maxInt(u32)) {
         // Unlikely, but doesn't break anything. Just gets slower: el isn't memoized
         return null;
     }
-    const index = page.state.next_style_slot;
+    const index = page.group.next_style_slot;
     el._style_slot = index;
-    page.state.next_style_slot = index + 1;
+    page.group.next_style_slot = index + 1;
     return index;
 }
 
@@ -340,7 +338,7 @@ pub fn releaseSlot(self: *StyleManager, el: *Element) void {
     const index = el._style_slot;
     el._style_slot = 0;
     // On failure the slot just isn't reused
-    page.state.free_style_slots.append(page.arena, index) catch {};
+    page.group.free_style_slots.append(page.arena, index) catch {};
 }
 
 fn ancestorFilter(self: *StyleManager, el: *Element) AncestorFilter.Bits {
@@ -2279,7 +2277,7 @@ pub fn focusChanged(self: *StyleManager, old: ?*Element, new: ?*Element) bool {
 // of the two targets stay hovered. Bound the scratch space and fall back
 // to the full stamp when many matching ancestors change together.
 pub fn hoverChanged(self: *StyleManager, old: *Element, new: *Element) bool {
-    if (self.dirty or self.hover.full or self.frame.page_state.element_shadow_roots.count() != 0) return false;
+    if (self.dirty or self.hover.full or self.frame.page_group.element_shadow_roots.count() != 0) return false;
     var roots: [16]*Node = undefined;
     var count: usize = 0;
     var sizes = false;
@@ -3185,7 +3183,7 @@ fn customReach(self: *const StyleManager, text: ?[]const u8, other: ?[]const u8)
     }
     var it = CssParser.parseDeclarationsList(text orelse "");
     while (it.next()) |declaration| {
-        const id = self.frame.page_state.css_custom_names.lookup(declaration.name) orelse continue;
+        const id = self.frame.page_group.css_custom_names.lookup(declaration.name) orelse continue;
         const memos = self.varReach(id);
         if (memos.subsetOf(reach)) {
             continue;
@@ -3475,7 +3473,7 @@ noinline fn recheckQueries(self: *StyleManager) void {
     self.last_container_match = null;
     const under = self.stale_under;
     self.stale_under = null;
-    if (self.query_results_version != self.frame.page_state.style_version) {
+    if (self.query_results_version != self.frame.page_group.style_version) {
         self.query_results.clearRetainingCapacity();
         return;
     }
@@ -3520,7 +3518,7 @@ fn answerKept(self: *StyleManager, container: *Element, query: *const ContainerQ
 
 /// The version the layout memos are valid for.
 pub fn layoutVersion(self: *const StyleManager) usize {
-    return self.frame.page_state.style_version + self.layout_bumps;
+    return self.frame.page_group.style_version + self.layout_bumps;
 }
 
 /// The version Document.extent is valid for: the layout's, plus height writes
@@ -3899,11 +3897,18 @@ fn rebuild(self: *StyleManager) !void {
             }
         }
     }
+    for (self.frame.document._adopted_style_sheets.items()) |sheet| {
+        if (try self.parseSheetIfApplies(build_arena.allocator(), sheet)) {
+            self.last_rule_sheet = sheet;
+        }
+    }
 
     // Trees with the same rules share them: a component's <style>, copied
     // into each of its instances, adds its rules once. By hash, then
     // compared; a collision just doesn't share.
     var rulesets: std.AutoHashMapUnmanaged(u64, u16) = .empty;
+    // each ruleset's sheets, by id - 1
+    var ruleset_sheets: std.ArrayList([]const *CSSStyleSheet) = .empty;
     // In the order they were attached: one added later doesn't renumber the
     // rulesets, which Cascade.keep would otherwise re-index
     var ordered: std.ArrayList(*ShadowRoot) = .empty;
@@ -3917,12 +3922,12 @@ fn rebuild(self: *StyleManager) !void {
         }
     }.lessThan);
     for (ordered.items) |shadow| {
-        const sheets = shadow._style_sheets.?._sheets.items;
+        const sheets = try treeSheets(build_arena.allocator(), shadow);
         const hash = try self.rulesHash(sheets);
         const gop = try rulesets.getOrPut(build_arena.allocator(), hash);
         if (gop.found_existing) {
             const id = gop.value_ptr.*;
-            if (self.sameRules(self.trees.items[id - 1]._style_sheets.?._sheets.items, sheets)) {
+            if (self.sameRules(ruleset_sheets.items[id - 1], sheets)) {
                 try self.tree_ids.put(arena, shadow, id);
                 continue;
             }
@@ -3931,6 +3936,7 @@ fn rebuild(self: *StyleManager) !void {
             break;
         }
         try self.trees.append(arena, shadow);
+        try ruleset_sheets.append(build_arena.allocator(), sheets);
         self.current_tree = @intCast(self.trees.items.len);
         defer self.current_tree = 0;
         if (gop.found_existing == false) {
@@ -3943,6 +3949,19 @@ fn rebuild(self: *StyleManager) !void {
     }
 
     try self.finalizeLayerRanks(build_arena.allocator());
+}
+
+// A shadow root's sheets in cascade order: its own, then its adopted ones
+fn treeSheets(build_arena: Allocator, shadow: *const ShadowRoot) ![]const *CSSStyleSheet {
+    const own: []const *CSSStyleSheet = if (shadow._style_sheets) |list| list._sheets.items else &.{};
+    const adopted = shadow._adopted_style_sheets.items();
+    if (adopted.len == 0) {
+        return own;
+    }
+    if (own.len == 0) {
+        return adopted;
+    }
+    return std.mem.concat(build_arena, *CSSStyleSheet, &.{ own, adopted });
 }
 
 // Whether the sheet added a rule
@@ -4002,11 +4021,14 @@ fn sameRules(self: *const StyleManager, a: []const *CSSStyleSheet, b: []const *C
         if (i == a.len or j == b.len) {
             return i == a.len and j == b.len;
         }
-        if (sameStore(&a[i]._store, &b[j]._store) == false) {
-            return false;
-        }
-        if (std.mem.eql(u8, a[i]._href orelse "", b[j]._href orelse "") == false) {
-            return false;
+        // one constructed sheet adopted by both
+        if (a[i] != b[j]) {
+            if (sameStore(&a[i]._store, &b[j]._store) == false) {
+                return false;
+            }
+            if (std.mem.eql(u8, a[i]._href orelse "", b[j]._href orelse "") == false) {
+                return false;
+            }
         }
         i += 1;
         j += 1;
@@ -4049,11 +4071,11 @@ fn sameStore(a: *const RuleStore, b: *const RuleStore) bool {
 const MAX_TREES = std.math.maxInt(u16) - 1;
 const NO_TREE: u16 = std.math.maxInt(u16);
 
-// The shadow roots whose sheets join this frame's cascade: those with sheets,
-// in this frame's document.
+// The shadow roots whose sheets join this frame's cascade: those with sheets
+// (their own or adopted), in this frame's document.
 fn cascadeTrees(self: *const StyleManager) CascadeTrees {
     return .{
-        .it = self.frame.page_state.element_shadow_roots.valueIterator(),
+        .it = self.frame.page_group.element_shadow_roots.valueIterator(),
         .document = self.frame.document.asNode(),
     };
 }
@@ -4065,8 +4087,8 @@ const CascadeTrees = struct {
     fn next(self: *CascadeTrees) ?*ShadowRoot {
         while (self.it.next()) |shadow_ptr| {
             const shadow = shadow_ptr.*;
-            const sheets = shadow._style_sheets orelse continue;
-            if (sheets._sheets.items.len == 0) {
+            const own = if (shadow._style_sheets) |sheets| sheets._sheets.items.len else 0;
+            if (own == 0 and shadow._adopted_style_sheets.items().len == 0) {
                 continue;
             }
             if (shadow._host.asNode().getRootNode(.{ .composed = true }) == self.document) {
@@ -4097,15 +4119,36 @@ pub fn isHidden(self: *StyleManager, el: *Element, options: CheckVisibilityOptio
 
 pub const Rendering = enum { visible, invisible, none };
 
-/// `.none` hides `el` and its subtree (display:none, here or above).
+/// `.none` hides `el` and its subtree (display:none, here or above, or
+/// content-visibility's skipped contents).
 /// `.invisible` hides `el` alone: visibility:hidden inherits, but a
 /// descendant can set it back to visible.
 pub fn rendering(self: *StyleManager, el: *Element) Rendering {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .visible;
     const props = self.visibilityProps(el);
-    if (props.isHidden(.{})) return .none;
+    if (props.isHidden(.{ .check_skipped = true })) return .none;
     return if (props.visibility_hidden) .invisible else .visible;
+}
+
+/// Computed content-visibility: hidden, which needn't apply (see contentSkip).
+pub fn hasContentVisibilityHidden(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).content_hidden;
+}
+
+/// content-visibility: hidden. `.contents`: el is rendered but its children
+/// aren't. `.all`: el is inside an ancestor's skipped contents, which
+/// isHidden reports with check_skipped.
+pub const ContentSkip = enum { no, contents, all };
+
+pub fn contentSkip(self: *StyleManager, el: *Element) ContentSkip {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .no;
+    const props = self.visibilityProps(el);
+    if (props.in_skipped_contents) return .all;
+    return if (props.skips_contents) .contents else .no;
 }
 
 /// The element's own display:none. Use `isHidden` to see if it's hidden by an ancestor
@@ -4155,8 +4198,9 @@ pub fn hasAuthorDisplayNone(self: *StyleManager, el: *Element) bool {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return false;
     const p = self.visibilityProps(el);
-    // `inherit` too is an author's
-    return p.keyword != .ua and p.display == .none;
+    // `inherit` too is an author's. A <noscript> computes to none whatever
+    // the author set, see neverRendered
+    return p.keyword != .ua and p.display == .none and (p.keyword == .none or neverRendered(el) == false);
 }
 
 /// Computed visibility:hidden, which inherits from the ancestors. Ignores
@@ -4376,27 +4420,20 @@ pub fn ownTextTransform(self: *StyleManager, el: *Element) TextTransform {
 pub fn whiteSpace(self: *StyleManager, el: *Element) text_measure.WhiteSpace {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{};
-    const p = self.textWrap(el);
-    return .{
-        .collapse = !p.white_space_collapse.keepsSpaces(),
-        .newlines = switch (p.white_space_collapse) {
-            .preserve, .preserve_breaks, .break_spaces => true,
-            .inherit, .collapse, .preserve_spaces => false,
-        },
-        .wrap = p.text_wrap_mode != .nowrap,
-    };
+    return self.textWrap(el).whiteSpace();
 }
 
 /// For tree walks that already know the parent's value, this returns null
 /// when it takes its parent value.
-pub fn ownKeepsSpaces(self: *StyleManager, el: *Element) ?bool {
+pub fn ownWhiteSpace(self: *StyleManager, el: *Element) ?text_measure.WhiteSpace {
     self.rebuildIfDirty() catch return null;
     if (self.text_wrap.hasRules() or el._flags.has_inline_style) {
         // Resolved: the parent's is memoized by now
-        return self.textWrapProps(el).white_space_collapse.keepsSpaces();
+        return self.textWrapProps(el).whiteSpace();
     }
     const ua = WhiteSpace.uaDefault(el.getTag()) orelse return null;
-    return ua.collapse.keepsSpaces();
+    const computed: TextWrap.Computed = .{ .white_space_collapse = ua.collapse, .text_wrap_mode = ua.wrap };
+    return computed.whiteSpace();
 }
 
 // el's resolved white-space. Most pages declare none: then the UA's is found
@@ -5242,7 +5279,7 @@ pub fn sizeContainment(self: *StyleManager, el: *Element) Container.Kind {
 /// Callers have run rebuildIfDirty.
 pub fn containerRuleMatches(self: *StyleManager, el: *Element, index: u16) bool {
     const parent = el.asNode().flatTreeParentElement(self.frame) orelse return false;
-    const version = self.frame.page_state.style_version;
+    const version = self.frame.page_group.style_version;
     if (self.last_container_match) |last| {
         if (last.parent == parent and last.rule == index and last.version == version) {
             return last.holds;
@@ -5309,7 +5346,7 @@ fn findContainer(self: *StyleManager, first_ancestor: *Element, query: *const Co
 }
 
 fn queryHolds(self: *StyleManager, container: *Element, query: *const ContainerQuery.Query) bool {
-    const version = self.frame.page_state.style_version;
+    const version = self.frame.page_group.style_version;
     if (self.query_results_version != version) {
         self.query_results.clearRetainingCapacity();
         self.query_results_version = version;
@@ -5319,7 +5356,7 @@ fn queryHolds(self: *StyleManager, container: *Element, query: *const ContainerQ
     }
     const holds = self.evaluateQuery(container, query);
     if (self.query_results.count() == 0) {
-        self.query_results_version = self.frame.page_state.style_version;
+        self.query_results_version = self.frame.page_group.style_version;
         self.queries_stale = false;
     }
     self.query_results.put(self.arena.allocator(), .{ container, query }, holds) catch {};
@@ -6655,7 +6692,7 @@ fn Group(comptime Spec: type) type {
         }
 
         fn fresh(self: *const Self, frame: *const Frame) bool {
-            return self.memo_version == frame.page_state.style_version;
+            return self.memo_version == frame.page_group.style_version;
         }
 
         fn store(computed: Computed) Stored {
@@ -6667,7 +6704,7 @@ fn Group(comptime Spec: type) type {
         }
 
         fn freshMemo(self: *Self, frame: *Frame) *Records(Stored) {
-            const version = frame.page_state.style_version;
+            const version = frame.page_group.style_version;
             if (self.memo_version != version) {
                 self.memo.clear();
                 self.detached = false;
@@ -6877,6 +6914,19 @@ fn Group(comptime Spec: type) type {
     };
 }
 
+/// Not rendered whatever its display: see Cascaded.never_rendered.
+pub fn neverRendered(el: *Element) bool {
+    return el.getTag() == .noscript or inClosedDetails(el);
+}
+
+/// A child of a closed <details> other than its summary.
+fn inClosedDetails(el: *Element) bool {
+    if (el.getTag() == .summary) return false;
+    const parent = el.parentElement() orelse return false;
+    const details = parent.is(Element.Html.Details) orelse return false;
+    return details.isClosed();
+}
+
 /// Centralizes UA-stylesheet display:none truth so `getComputedStyle().display`
 /// (via `hasDisplayNone`) and `el.checkVisibility()` (via `isHidden`) agree.
 /// Spec: HTML Rendering §15.3.1 "Hidden elements".
@@ -6886,7 +6936,8 @@ fn matchesUaDisplayNoneRule(el: *Element, frame: *Frame) bool {
     const tag = el.getTag();
     if (tag.isHiddenByUaStylesheet()) return true;
 
-    if (el.hasAttributeInterned("hidden")) return true;
+    // until-found hides with content-visibility instead, see Visibility.finish
+    if (el.hasAttributeInterned("hidden") and el.isHiddenUntilFound() == false) return true;
 
     // input[type="hidden" i] { display: none !important }
     // _input_type is parsed case-insensitively at attribute-set time.
@@ -6905,17 +6956,8 @@ fn matchesUaDisplayNoneRule(el: *Element, frame: *Frame) bool {
         return true;
     }
 
-    // details:not([open]) > *:not(summary) { display: none }
-    if (tag != .summary) {
-        if (el.parentElement()) |parent| {
-            if (parent.is(Element.Html.Details)) |d| {
-                if (d.isClosed()) {
-                    return true;
-                }
-            }
-        }
-    }
-
+    // details:not([open]) > *:not(summary) { display: none } is neverRendered,
+    // which beats an author display too
     return false;
 }
 
@@ -7003,14 +7045,25 @@ fn appendable(self: *const StyleManager, sheet: *CSSStyleSheet, index: u32) bool
     if (index + 1 != sheet._store.length()) {
         return false;
     }
-    const sheets = self.frame.document._style_sheets orelse return false;
+    const document = self.frame.document;
+    const own: []const *CSSStyleSheet = if (document._style_sheets) |sheets| sheets._sheets.items else &.{};
     var past_last = self.last_rule_sheet == null;
-    for (sheets._sheets.items) |s| {
+    for (own) |s| {
         if (s == self.last_rule_sheet) {
             past_last = true;
         }
         if (s == sheet) {
             return past_last;
+        }
+    }
+    const adopted = &document._adopted_style_sheets;
+    for (adopted.items()) |s| {
+        if (s == self.last_rule_sheet) {
+            past_last = true;
+        }
+        if (s == sheet) {
+            // A shadow root adopting it too needs the rule in its tree
+            return past_last and adopted.count(sheet) == sheet._adoptions;
         }
     }
     return false;
@@ -7023,7 +7076,7 @@ fn extractLazyDeclarations(self: *StyleManager, block: *const DeclarationBlock) 
 
     var declared: std.ArrayList(LazyDeclaration) = .empty;
     var lazy_animation: LazyAnimation = .{};
-    var it = block.iterator(&self.frame.page_state.css_custom_names);
+    var it = block.iterator(&self.frame.page_group.css_custom_names);
     while (it.next()) |declaration| {
         if (isLazy(declaration.id)) {
             // Not duping declaration.value is risky, but ok. Any write to the
@@ -7144,7 +7197,7 @@ pub const Trees = struct {
 // the hot loops then don't check.
 pub fn elementTrees(self: *const StyleManager, el: *Element) ?Trees {
     // Small enough to inline: called for every element and var() lookup
-    if (self.frame.page_state.element_shadow_roots.count() == 0) {
+    if (self.frame.page_group.element_shadow_roots.count() == 0) {
         return null;
     }
     return self.scopedTrees(el);
@@ -7498,7 +7551,7 @@ pub fn getBucketKey(compound: Selector.Compound) ?BucketKey {
 /// shorthand and its longhands the same precedence as the source text.
 fn extractDeclared(comptime Declared: type, block: *const DeclarationBlock, frame: *const Frame) Slots(Declared) {
     var slots: Slots(Declared) = .{};
-    var it = block.iterator(&frame.page_state.css_custom_names);
+    var it = block.iterator(&frame.page_group.css_custom_names);
     while (it.next()) |declaration| {
         slots.apply(declaration.id, declaration.value, declaration.important);
     }
@@ -7689,7 +7742,7 @@ fn matchesSelector(el: *Element, selector: Selector.Selector, ctx: SelectorList.
 // the style version.
 pub fn nthCache(self: *StyleManager) *SelectorList.NthCache {
     const page = self.frame.page;
-    const version = page.state.dom_version +% page.state.style_version;
+    const version = page.group.dom_version +% page.group.style_version;
     if (self.nth_version != version) {
         self.nth.clear();
         self.nth_version = version;
@@ -8318,10 +8371,8 @@ pub const Length = packed struct(u36) {
     // The px in one of a relative unit
     fn unitSize(unit: Unit, style_manager: *StyleManager, el: *Element) f64 {
         return switch (unit) {
-            .vw, .vh, .calc_vw, .calc_vh => {
-                const viewport = style_manager.frame.page.getViewport();
-                return @as(f64, @floatFromInt(if (unit == .vw or unit == .calc_vw) viewport.width else viewport.height)) / 100.0;
-            },
+            .vw, .calc_vw => style_manager.viewportUnit(.width),
+            .vh, .calc_vh => style_manager.viewportUnit(.height),
             .em, .calc_em => style_manager.computedFontSize(el),
             .rem, .calc_rem => style_manager.computedFontSize(style_manager.frame.document.getDocumentElement()),
             else => unreachable,
@@ -8426,13 +8477,13 @@ pub const Percent = struct {
 /// stores the rem as pixels (DEFAULT_FONT_SIZE); a rem that's the only
 /// relative term is kept. Not a huge deal given that we only track inline
 /// font-sizes for now.
-const Calc = struct {
+pub const Calc = struct {
     // Indexed by Term
     terms: [6]f64 = @splat(0),
     // A <number> (in px's slot), not a length: what * and / scale by
     number: bool = false,
 
-    const Term = enum { px, percent, vw, vh, em, rem };
+    pub const Term = enum { px, percent, vw, vh, em, rem };
 
     // The value's bits: two f16s. Both finite, the f32 is too (its exponent
     // is in the high f16's), so it's never a NaN to compare.
@@ -8527,12 +8578,12 @@ const Calc = struct {
     // Recursive descent over the tokens: a sum of products of values. A + or
     // - needs whitespace around it, so `100%-2px` (a percentage, then -2px)
     // doesn't parse, as in a browser.
-    const Parser = struct {
+    pub const Parser = struct {
         tokenizer: Tokenizer,
         depth: u8 = 0,
 
         // Past `calc(`, through its `)`
-        fn calc(self: *Parser) ?Calc {
+        pub fn calc(self: *Parser) ?Calc {
             const first = self.nextToken() orelse return null;
             if (first != .function or std.ascii.eqlIgnoreCase(first.function, "calc") == false) {
                 return null;
@@ -8617,7 +8668,7 @@ const Calc = struct {
         }
 
         // The next token, past whitespace and comments
-        fn nextToken(self: *Parser) ?Tokenizer.Token {
+        pub fn nextToken(self: *Parser) ?Tokenizer.Token {
             while (self.tokenizer.next()) |token| {
                 switch (token) {
                     .white_space, .comment => {},
@@ -8645,7 +8696,7 @@ const Calc = struct {
 const Visibility = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float" };
+        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility" };
 
         // Null for an invalid value: the declaration is dropped
         keyword: ?DisplayKeyword = null,
@@ -8660,6 +8711,8 @@ const Visibility = struct {
         pointer_events_none: ??bool = null,
         position: ?Position = null,
         float: ?Float = null,
+        // TODO (maybe): model 'auto' (we treat it as visible).
+        content_hidden: ?bool = null,
 
         pub fn accepts(id: properties.Id, value: []const u8) bool {
             return id != .display or DisplayKeyword.parse(value) != null;
@@ -8714,6 +8767,14 @@ const Visibility = struct {
                 .float => {
                     self.float = Float.parse(value);
                 },
+                .@"content-visibility" => {
+                    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+                    if (std.ascii.eqlIgnoreCase(trimmed, "hidden")) {
+                        self.content_hidden = true;
+                    } else if (std.ascii.eqlIgnoreCase(trimmed, "visible") or std.ascii.eqlIgnoreCase(trimmed, "auto") or std.ascii.eqlIgnoreCase(trimmed, "initial") or std.ascii.eqlIgnoreCase(trimmed, "unset")) {
+                        self.content_hidden = false;
+                    }
+                },
                 else => {},
             }
         }
@@ -8749,8 +8810,16 @@ const Visibility = struct {
         pointer_events_none: ?bool = null,
         // see Node.isOutsideFlatTree. Hidden like display:none
         outside_flat_tree: bool = false,
+        // Not rendered whatever an author rule sets its display to: <noscript>
+        // with scripting enabled (Chrome creates no box for it), and the
+        // content of a closed <details> (Chrome hides its ::details-content).
+        never_rendered: bool = false,
         position: Position = .static,
         float: Float = .none,
+        // Declared, or the UA's for hidden=until-found, see finish
+        content_hidden: bool = false,
+        // A caption's box is block_level, but content-visibility doesn't apply
+        caption: bool = false,
     };
 
     // What a box's children are to it: a flex or grid container's are its
@@ -8761,7 +8830,7 @@ const Visibility = struct {
         other,
     };
 
-    const Computed = packed struct(u32) {
+    const Computed = packed struct(u64) {
         display: Display = .other,
         // Blockified for a flex or grid item, see resolve
         box: Box = .inline_level,
@@ -8786,14 +8855,24 @@ const Visibility = struct {
         children_are: Items = .none,
         // What it is to its box parent: its parent's children_are
         item_of: Items = .none,
+        // content-visibility: hidden, applying or not, for getComputedStyle
+        content_hidden: bool = false,
+        // content-visibility: hidden on a box it applies to: its children
+        // aren't rendered, but it is
+        skips_contents: bool = false,
+        in_skipped_contents: bool = false, // An ancestor's skips_contents
+        _: u29 = 0,
 
         fn resolve(own: Cascaded, parent: Computed) Computed {
             const inherits = own.keyword == .inherit;
-            const kind = if (inherits) parent.display else own.display;
+            // No box, whatever its display: the layout, the PNG and hit
+            // testing all skip a .none. getComputedStyle reports the keyword.
+            const kind = if (own.never_rendered) .none else if (inherits) parent.display else own.display;
             const box = if (inherits) parent.box else own.box;
+            const used_box = if (parent.children_are != .none) box.blockified() else box;
             return .{
                 .display = kind,
-                .box = if (parent.children_are != .none) box.blockified() else box,
+                .box = used_box,
                 .keyword = own.keyword,
                 .flex_column = own.flex_column,
                 .flex_wrap = own.flex_wrap,
@@ -8814,11 +8893,27 @@ const Visibility = struct {
                     .none, .other => .none,
                 },
                 .item_of = parent.children_are,
+                .content_hidden = own.content_hidden,
+                .skips_contents = own.content_hidden and kind != .none and skipsContentsOf(used_box, own),
+                .in_skipped_contents = parent.skips_contents or parent.in_skipped_contents,
+            };
+        }
+
+        // The boxes content-visibility applies to. Not a table, a table's row
+        // or group, nor a plain inline box, unless a float or out-of-flow
+        // position blockifies it.
+        fn skipsContentsOf(box: Box, own: Cascaded) bool {
+            return switch (box) {
+                .block_level => own.caption == false,
+                .atomic_inline, .table_cell => true,
+                .inline_level, .table_row, .table_row_group => own.float != .none or own.position.outOfFlow(),
+                .table, .contents => false,
             };
         }
 
         fn isHidden(self: Computed, options: CheckVisibilityOptions) bool {
             return self.in_display_none or
+                (options.check_skipped and self.in_skipped_contents) or
                 (options.check_visibility and self.visibility_hidden) or
                 (options.check_opacity and self.in_opacity_zero);
         }
@@ -8829,8 +8924,14 @@ const Visibility = struct {
     // element — per CSS Cascade §6.1 any normal-origin author rule beats UA
     // origin regardless of specificity, so `.x { display: flex }` on a
     // `<div class="x" hidden>` must report visible.
-    pub fn finish(p: *Cascaded, el: *Element, frame: *Frame, _: *const Priorities(Declared)) void {
+    pub fn finish(p: *Cascaded, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
         p.outside_flat_tree = el.asNode().isOutsideFlatTree();
+        p.never_rendered = neverRendered(el);
+        // [hidden=until-found i]:not(embed) { content-visibility: hidden }
+        if (priorities.get(.content_hidden) == 0 and el.isHiddenUntilFound()) {
+            p.content_hidden = true;
+        }
+        p.caption = p.keyword == .table_caption or (p.keyword == .ua and el.getTag() == .caption);
         // `revert` is the UA's value, as if nothing declared one
         p.author_display = p.keyword != .ua;
         p.display = p.keyword.display();
@@ -9557,6 +9658,17 @@ const TextWrap = struct {
     const Computed = packed struct(u5) {
         text_wrap_mode: WrapMode = .wrap,
         white_space_collapse: SpaceCollapse = .collapse,
+
+        fn whiteSpace(self: Computed) text_measure.WhiteSpace {
+            return .{
+                .collapse = !self.white_space_collapse.keepsSpaces(),
+                .newlines = switch (self.white_space_collapse) {
+                    .preserve, .preserve_breaks, .break_spaces => true,
+                    .inherit, .collapse, .preserve_spaces => false,
+                },
+                .wrap = self.text_wrap_mode != .nowrap,
+            };
+        }
 
         fn resolve(own: Cascaded, parent: Computed) Computed {
             return .{
@@ -10369,6 +10481,7 @@ const MAX_DOC_ORDER: u32 = std.math.maxInt(u21) - 1;
 const CheckVisibilityOptions = struct {
     check_visibility: bool = false,
     check_opacity: bool = false,
+    check_skipped: bool = false, //content-visiblity's skipped content
 };
 
 // Inline styles win over the stylesheets of the same importance, and the
@@ -10772,7 +10885,7 @@ pub fn customPropertyId(self: *StyleManager, el: *Element, name: []const u8) ?pr
     self.rebuildIfDirty() catch return null;
 
     // The rebuild numbered every sheet's custom names
-    const custom_names = &self.frame.page_state.css_custom_names;
+    const custom_names = &self.frame.page_group.css_custom_names;
     if (custom_names.lookup(name)) |id| {
         return id;
     }
@@ -10850,7 +10963,7 @@ fn expandVar(self: *StyleManager, el: *Element, reach: Memos, name: []const u8, 
     const page = self.frame.page;
     // Numbered even when nothing declares it: what declares it later then
     // finds what it reaches.
-    const id = (page.state.css_custom_names.intern(page.arena, name) catch return false) orelse return false;
+    const id = (page.group.css_custom_names.intern(page.arena, name) catch return false) orelse return false;
     const rules = self.parsedRules(self.lazy_rules.getPtr(id)) catch return false;
     self.varRead(id, reach, rules);
 
@@ -11013,7 +11126,7 @@ pub fn animation(self: *StyleManager, el: *Element) Animation {
     // names aliased, and a shorthand dropping the longhands before it.
     var inline_declared: LazyAnimation = .{};
     if (el.inlineStyle(self.frame)) |style| {
-        var it = style.asCSSStyleDeclaration().declarationBlock().iterator(&self.frame.page_state.css_custom_names);
+        var it = style.asCSSStyleDeclaration().declarationBlock().iterator(&self.frame.page_group.css_custom_names);
         while (it.next()) |declaration| {
             const animation_property = Animation.Property.fromId(declaration.id) orelse continue;
             const value = declaration.value;
@@ -11132,22 +11245,31 @@ fn sheetsMentionKeyframes(self: *StyleManager) bool {
 }
 
 fn searchSheetsForKeyframes(self: *StyleManager) !bool {
-    if (self.frame.document._style_sheets) |sheets| {
-        if (try self.listMentionsKeyframes(sheets)) {
+    const document = self.frame.document;
+    if (document._style_sheets) |sheets| {
+        if (try self.listMentionsKeyframes(sheets._sheets.items)) {
             return true;
         }
     }
+    if (try self.listMentionsKeyframes(document._adopted_style_sheets.items())) {
+        return true;
+    }
     var trees = self.cascadeTrees();
     while (trees.next()) |shadow| {
-        if (try self.listMentionsKeyframes(shadow._style_sheets.?)) {
+        if (shadow._style_sheets) |sheets| {
+            if (try self.listMentionsKeyframes(sheets._sheets.items)) {
+                return true;
+            }
+        }
+        if (try self.listMentionsKeyframes(shadow._adopted_style_sheets.items())) {
             return true;
         }
     }
     return false;
 }
 
-fn listMentionsKeyframes(self: *StyleManager, sheets: *const StyleSheetList) !bool {
-    for (sheets._sheets.items) |sheet| {
+fn listMentionsKeyframes(self: *StyleManager, sheets: []const *CSSStyleSheet) !bool {
+    for (sheets) |sheet| {
         if (!self.sheetApplies(sheet)) {
             continue;
         }
@@ -11287,42 +11409,69 @@ fn parsedRules(self: *StyleManager, maybe_property: ?*LazyRules) ![]const Parsed
     return parsed.items;
 }
 
-/// Bounds computedFontSize's ancestor recursion (the parent walk and
-/// `inherit`/relative-unit chains share it).
-const MAX_FONT_ANCESTOR_DEPTH = 32;
+/// Bounds the relative values computedFontSize resolves through (em, %,
+/// larger, calc(), rem), each continuing from the parent or the root.
+const MAX_FONT_RELATIVE_HOPS = 32;
 
 /// The font-size an element inherits when nothing declares one and when an
 /// element is part of a frameless document.
 pub const DEFAULT_FONT_SIZE = 16;
 
-/// Computed font-size in CSS pixels. We do what we can, namely inline styles
-/// font-related attributes, up the parent chain.
+/// Computed font-size in CSS pixels, as layout measures text: from inline
+/// styles and font-related attributes, up the parent chain.
 /// Reading sheets here would make the root's font size differ from 16px:
 /// calc() folds a rem next to another relative term at DEFAULT_FONT_SIZE
 /// (see Calc), so that needs revisiting then.
 pub fn computedFontSize(self: *StyleManager, element: ?*Element) f64 {
     self.assertOwns(element);
-    return self.computedFontSizeAt(element, 0);
+    return self.computedFontSizeAt(InlineFontSize{}, element, 0);
 }
 
-fn computedFontSizeAt(self: *StyleManager, element: ?*Element, depth: u8) f64 {
-    if (depth >= MAX_FONT_ANCESTOR_DEPTH) {
+/// The font-size getComputedStyle reports: like computedFontSize, but with
+/// `--experimental-features computedstyle` from every sheet too (see
+/// cascadedValue). Layout still measures text at computedFontSize.
+pub fn cascadedFontSize(self: *StyleManager, allocator: Allocator, element: *Element) f64 {
+    self.assertOwns(element);
+    return self.computedFontSizeAt(CascadedFontSize{ .allocator = allocator }, element, 0);
+}
+
+// Where computedFontSizeAt reads what an element declares. Layout's walk is
+// hot: its source has no state, so it has nothing to pass or branch on.
+const InlineFontSize = struct {
+    fn declared(_: InlineFontSize, style_manager: *StyleManager, el: *Element) ?[]const u8 {
+        return style_manager.inlineStyleValue(el, .@"font-size");
+    }
+};
+
+const CascadedFontSize = struct {
+    allocator: Allocator,
+
+    fn declared(self: CascadedFontSize, style_manager: *StyleManager, el: *Element) ?[]const u8 {
+        return style_manager.cascadedValue(self.allocator, el, .@"font-size");
+    }
+};
+
+// Inheriting is free: only a relative value's hop spends `hops`
+fn computedFontSizeAt(self: *StyleManager, source: anytype, element: ?*Element, hops: u8) f64 {
+    if (hops >= MAX_FONT_RELATIVE_HOPS) {
         return DEFAULT_FONT_SIZE;
     }
-    const current = element orelse return DEFAULT_FONT_SIZE;
-    const parent = current.asNode().flatTreeParentElement(self.frame);
-
-    if (self.inlineStyleValue(current, .@"font-size")) |raw| {
-        if (self.parseFontSize(raw, parent, depth + 1)) |size| {
-            return size;
+    var current = element;
+    while (current) |el| {
+        const parent = el.asNode().flatTreeParentElement(self.frame);
+        if (source.declared(self, el)) |raw| {
+            if (self.parseFontSize(source, raw, parent, hops + 1)) |size| {
+                return size;
+            }
         }
-    }
-    if (current.getAttributeSafe(comptime .wrap("font-size"))) |raw| {
-        if (self.parseFontSize(raw, parent, depth + 1)) |size| {
-            return size;
+        if (el.getAttributeSafe(comptime .wrap("font-size"))) |raw| {
+            if (self.parseFontSize(source, raw, parent, hops + 1)) |size| {
+                return size;
+            }
         }
+        current = parent;
     }
-    return self.computedFontSizeAt(parent, depth + 1);
+    return DEFAULT_FONT_SIZE;
 }
 
 /// `inherit`, or `unset` on an inherited property.
@@ -11358,10 +11507,10 @@ const font_size_keywords = std.StaticStringMapWithEql(f64, std.static_string_map
     .{ "xxx-large", 48 },
 });
 
-fn parseFontSize(self: *StyleManager, raw: []const u8, parent: ?*Element, depth: u8) ?f64 {
+fn parseFontSize(self: *StyleManager, source: anytype, raw: []const u8, parent: ?*Element, hops: u8) ?f64 {
     const value = std.mem.trim(u8, raw, " \t\r\n\x0c");
     if (inheritsKeyword(value)) {
-        return self.computedFontSizeAt(parent, depth);
+        return self.computedFontSizeAt(source, parent, hops);
     }
     if (std.ascii.eqlIgnoreCase(value, "initial")) {
         return DEFAULT_FONT_SIZE;
@@ -11370,23 +11519,63 @@ fn parseFontSize(self: *StyleManager, raw: []const u8, parent: ?*Element, depth:
         return size;
     }
     if (std.ascii.eqlIgnoreCase(value, "smaller")) {
-        return self.computedFontSizeAt(parent, depth) / 1.2;
+        return self.computedFontSizeAt(source, parent, hops) / 1.2;
     }
     if (std.ascii.eqlIgnoreCase(value, "larger")) {
-        return self.computedFontSizeAt(parent, depth) * 1.2;
+        return self.computedFontSizeAt(source, parent, hops) * 1.2;
+    }
+    if (Calc.isCalc(value)) {
+        var parser: Calc.Parser = .{ .tokenizer = .{ .input = value } };
+        const calc = parser.calc() orelse return null;
+        if (parser.nextToken() != null or calc.number) {
+            return null;
+        }
+        const terms = calc.terms;
+        var size = terms[@backingInt(Calc.Term.px)];
+        // A percentage is of the parent's size, like an em
+        const em = terms[@backingInt(Calc.Term.em)] + terms[@backingInt(Calc.Term.percent)] / 100.0;
+        if (em != 0) {
+            size += em * self.computedFontSizeAt(source, parent, hops);
+        }
+        if (terms[@backingInt(Calc.Term.rem)] != 0) {
+            size += terms[@backingInt(Calc.Term.rem)] * self.rootFontSize(source, parent, hops);
+        }
+        size += terms[@backingInt(Calc.Term.vw)] * self.viewportUnit(.width);
+        size += terms[@backingInt(Calc.Term.vh)] * self.viewportUnit(.height);
+        // calc() is clamped to the property's range, never invalid for it
+        return if (std.math.isFinite(size)) @max(size, 0) else null;
     }
 
     const parsed = units.parse(value) catch return null;
     const factor = units.absoluteLengthFactor(parsed.unit) orelse switch (parsed.unit) {
-        .percentage => self.computedFontSizeAt(parent, depth) / 100.0,
-        .em => self.computedFontSizeAt(parent, depth),
-        .ex => self.computedFontSizeAt(parent, depth) / 2.0,
-        // The root's own `rem` resolves against the initial size.
-        .rem => if (parent == null) DEFAULT_FONT_SIZE else self.computedFontSizeAt(self.frame.document.getDocumentElement(), depth),
+        .percentage => self.computedFontSizeAt(source, parent, hops) / 100.0,
+        .em => self.computedFontSizeAt(source, parent, hops),
+        .ex => self.computedFontSizeAt(source, parent, hops) / 2.0,
+        .rem => self.rootFontSize(source, parent, hops),
+        .vw => self.viewportUnit(.width),
+        .vh => self.viewportUnit(.height),
         else => return null,
     };
     const size = parsed.value * factor;
     return if (size >= 0 and std.math.isFinite(size)) size else null;
+}
+
+// What a rem is on an element whose parent is `parent`: the root's own
+// resolves against the initial size.
+fn rootFontSize(self: *StyleManager, source: anytype, parent: ?*Element, hops: u8) f64 {
+    if (parent == null) {
+        return DEFAULT_FONT_SIZE;
+    }
+    return self.computedFontSizeAt(source, self.frame.document.getDocumentElement(), hops);
+}
+
+/// The px in a vw or a vh
+pub fn viewportUnit(self: *StyleManager, axis: enum { width, height }) f64 {
+    const viewport = self.frame.page.getViewport();
+    return @as(f64, @floatFromInt(switch (axis) {
+        .width => viewport.width,
+        .height => viewport.height,
+    })) / 100.0;
 }
 
 const testing = @import("../testing.zig");
@@ -11438,7 +11627,7 @@ test "StyleManager: memo: a custom property reaches the memos that read it throu
 
     try testing.expectEqual(10, sm.declaredSize(p, .width));
     try testing.expectEqual(10, sm.declaredSize(other, .width));
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const fills = sm.geometry.fills;
 
     // Only a colour reads --c, and no memo reads a colour
@@ -11450,7 +11639,7 @@ test "StyleManager: memo: a custom property reaches the memos that read it throu
     try testing.expectEqual(false, sm.dirty);
     try testing.expect(sm.geometry.memo.contains(p));
     try testing.expectEqual(@as(?f64, 100), sm.getCachedLayout(p, .box_width));
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 
     // A width reads --w: what's under the element it changed on
     try style.setProperty("--w", "20px", null, frame);
@@ -11460,7 +11649,7 @@ test "StyleManager: memo: a custom property reaches the memos that read it throu
     try testing.expectEqual(20, sm.declaredSize(p, .width));
     try testing.expectEqual(10, sm.declaredSize(other, .width));
     try testing.expectEqual(fills + 1, sm.geometry.fills);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 
     // The value it has
     try style.setProperty("--w", "20px", null, frame);
@@ -11469,7 +11658,7 @@ test "StyleManager: memo: a custom property reaches the memos that read it throu
     // A rule declaring it reaches every memo, like any tracked rule
     _ = try sheet.insertRule("div { --w: 30px }", 4, frame);
     try testing.expectEqual(false, sm.dirty);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
     try testing.expectEqual(20, sm.declaredSize(p, .width));
     try testing.expectEqual(30, sm.declaredSize(other, .width));
 }
@@ -11975,11 +12164,11 @@ test "StyleManager: memo: an inline write it doesn't cascade keeps it" {
     const style = (try div.getOrCreateStyle(frame)).asCSSStyleDeclaration();
 
     // A carousel moves each slide with a transform, many times a second
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     try style.setProperty("transform", "translateX(-50px)", null, frame);
     try style.setProperty("z-index", "2", null, frame);
     _ = try style.removeProperty("transform", frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectString("z-index: 2;", div.getAttributeSafe(comptime .wrap("style")).?);
 
     // Once a selector reads the style attribute, any write can change a match
@@ -12073,14 +12262,14 @@ test "StyleManager: memo: attribute writes no selector reads keep it" {
     try testing.expectEqual(true, sm.readsAttribute("HIDDEN"));
 
     // Unread names and same-value writes keep the memo
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     try div.setAttribute(comptime .wrap("data-track"), comptime .wrap("1"), frame);
     try div.setAttribute(comptime .wrap("aria-label"), comptime .wrap("x"), frame);
     try div.setAttribute(comptime .wrap("title"), comptime .wrap("x"), frame);
     try div.setAttribute(comptime .wrap("href"), comptime .wrap("/x"), frame);
     try div.removeAttribute(comptime .wrap("data-track"), frame);
     try div.setAttribute(comptime .wrap("data-open"), comptime .wrap(""), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 
     // Names read inside :not() and :has() drop it
     try div.removeAttribute(comptime .wrap("data-open"), frame);
@@ -12091,12 +12280,12 @@ test "StyleManager: memo: attribute writes no selector reads keep it" {
 
     // Names a pseudo-class reads: :disabled reads disabled
     try p.setAttribute(comptime .wrap("disabled"), comptime .wrap(""), frame);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
 
     // Names the engine reads whatever the rules
-    const before = frame.page_state.style_version;
+    const before = frame.page_group.style_version;
     try div.setAttribute(comptime .wrap("hidden"), comptime .wrap(""), frame);
-    try testing.expect(frame.page_state.style_version != before);
+    try testing.expect(frame.page_group.style_version != before);
     try testing.expectEqual(true, sm.hasDisplayNone(div));
 }
 
@@ -12119,14 +12308,14 @@ test "StyleManager: memo: a tree change drops only what it can reach" {
     const section = div.nextSibling().?;
 
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const layout_version = sm.layoutVersion();
     const cascades = sm.visibility.cascades;
 
     // An insertion into section keeps p's entry, but moves the layout memos
     const in_section = try doc.createElement("i", null, frame);
     _ = try section.appendChild(in_section.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expect(sm.layoutVersion() != layout_version);
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
     try testing.expectEqual(cascades, sm.visibility.cascades);
@@ -12135,7 +12324,7 @@ test "StyleManager: memo: a tree change drops only what it can reach" {
     // appended can change; div and p keep their entries
     const after_p = try doc.createElement("i", null, frame);
     _ = try div.appendChild(after_p.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(after_p));
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
     try testing.expectEqual(cascades + 1, sm.visibility.cascades);
@@ -12152,7 +12341,7 @@ test "StyleManager: memo: a tree change drops only what it can reach" {
 
     // A removed element inherited from its old ancestors
     _ = try div.removeChild(p.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     const before_read = sm.visibility.cascades;
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
     try testing.expectEqual(before_read + 1, sm.visibility.cascades);
@@ -12160,7 +12349,7 @@ test "StyleManager: memo: a tree change drops only what it can reach" {
     // A :has() subject moving in reaches the ancestors: everything goes
     const b = try doc.createElement("b", null, frame);
     _ = try section.appendChild(b.asNode(), frame);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(in_section));
 }
 
@@ -12192,21 +12381,21 @@ test "StyleManager: memo: form controls and :has() subjects widen a tree change"
     }
     try testing.expectEqual(1, sm.has.depth);
     try testing.expectEqual(false, sm.has.unbounded);
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // A row with a control and an image, outside any form: the image's
     // anchor is the row, which moves with it, so nothing above is touched
     const li = try doc.createElement("li", null, frame);
     try Frame.parse.htmlAsChildren(frame, li.asNode(), "<input class=ctl required><img>");
     _ = try ul.appendChild(li.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(true, sm.visibility.memo.contains(p));
     try testing.expectEqual(true, sm.visibility.memo.contains(main.as(Element)));
 
     // An image on its own: ul anchors on it, so ul's parent's subtree
     const img = try doc.createElement("img", null, frame);
     _ = try ul.appendChild(img.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(true, sm.visibility.memo.contains(p));
     try testing.expectEqual(false, sm.visibility.memo.contains(main.as(Element)));
 
@@ -12214,7 +12403,7 @@ test "StyleManager: memo: form controls and :has() subjects widen a tree change"
     _ = sm.hasVisibilityHiddenInherited(main.as(Element));
     const input = try doc.createElement("input", null, frame);
     _ = try form.firstChild().?.appendChild(input.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(false, sm.visibility.memo.contains(section.as(Element)));
     try testing.expectEqual(true, sm.visibility.memo.contains(p));
 
@@ -12226,7 +12415,7 @@ test "StyleManager: memo: form controls and :has() subjects widen a tree change"
     const radio = try doc.createElement("input", null, frame);
     try radio.setAttribute(comptime .wrap("type"), comptime .wrap("radio"), frame);
     _ = try ul.appendChild(radio.asNode(), frame);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
 }
 
 test "StyleManager: memo: a class change drops what its selectors reach" {
@@ -12269,19 +12458,19 @@ test "StyleManager: memo: a class change drops what its selectors reach" {
     try testing.expectEqual(null, sm.class_reach.get("hook"));
 
     _ = sm.hasVisibilityHiddenInherited(i);
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const layout_version = sm.layoutVersion();
     const cascades = sm.visibility.cascades;
 
     // No selector names it: nothing moves
     try section.setAttribute(comptime .wrap("class"), comptime .wrap("hook"), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(layout_version, sm.layoutVersion());
 
     // Its subtree only: p keeps its entry. And only its styles: no box
     // moves with a visibility.
     try section.setAttribute(comptime .wrap("class"), comptime .wrap("hook a"), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(layout_version, sm.layoutVersion());
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(i));
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
@@ -12293,7 +12482,7 @@ test "StyleManager: memo: a class change drops what its selectors reach" {
 
     // In a :has() argument: everything
     try i.setAttribute(comptime .wrap("class"), comptime .wrap("k"), frame);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
 }
 
 test "StyleManager: a selector no element can match isn't tracked" {
@@ -12360,11 +12549,11 @@ test "StyleManager: memo: a focus move drops what :focus and :focus-within reach
     try testing.expectEqual(null, sm.focus_within_reach);
 
     // Nothing reads focus: a noop
-    var version = frame.page_state.style_version;
+    var version = frame.page_group.style_version;
     try first.focus(frame);
     try testing.expectEqual(first, doc._active_element.?);
     try first.blur(frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 
     const reading = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
     try reading.asNode().setTextContent("div:focus-within .a { display: none } input:focus + b { display: none }", frame);
@@ -12374,9 +12563,9 @@ test "StyleManager: memo: a focus move drops what :focus and :focus-within reach
     try testing.expectEqual(ClassReach.subtree, sm.focus_within_reach.?);
 
     // From no focus, every ancestor's :focus-within flips
-    version = frame.page_state.style_version;
+    version = frame.page_group.style_version;
     try first.focus(frame);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
     try testing.expectEqual(true, sm.hasDisplayNone(p));
     try testing.expectEqual(false, sm.hasDisplayNone(b));
 
@@ -12385,9 +12574,9 @@ test "StyleManager: memo: a focus move drops what :focus and :focus-within reach
     while (child) |c| : (child = c.nextSibling()) {
         try testing.expectEqual(false, sm.hasDisplayNone(c.as(Element)));
     }
-    version = frame.page_state.style_version;
+    version = frame.page_group.style_version;
     try second.focus(frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(false, sm.hasDisplayNone(p));
     try testing.expectEqual(true, sm.hasDisplayNone(b));
     try testing.expectEqual(true, sm.visibility.memo.contains(u));
@@ -12398,9 +12587,9 @@ test "StyleManager: memo: a focus move drops what :focus and :focus-within reach
     _ = try body.appendChild(anchored.asNode(), frame);
     try testing.expectEqual(false, sm.hasDisplayNone(u));
     try testing.expectEqual(ClassReach.full, sm.focus_reach.?);
-    version = frame.page_state.style_version;
+    version = frame.page_group.style_version;
     try first.focus(frame);
-    try testing.expect(frame.page_state.style_version != version);
+    try testing.expect(frame.page_group.style_version != version);
 }
 
 test "StyleManager: memo: a tree change reaches every sibling only when one can match" {
@@ -12451,7 +12640,7 @@ test "StyleManager: memo: a tree change reaches every sibling only when one can 
     try testing.expectEqual(true, siblings.following.keys.names.contains("mark"));
     try testing.expectEqual(false, siblings.earlier.any);
     try testing.expectEqual(true, siblings.earlier.keys.tags.contains(.li));
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // Not a .mark, before rows that can't be the <li>: only what's inserted
     var walked = sm.walked;
@@ -12480,7 +12669,7 @@ test "StyleManager: memo: a tree change reaches every sibling only when one can 
     try testing.expectEqual(false, sm.hasDisplayNone(last_li));
     _ = try ul.appendChild((try doc.createElement("li", null, frame)).asNode(), frame);
     try testing.expectEqual(true, sm.hasDisplayNone(last_li));
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 
     // `a:first-child ~ b`: a's match reads its own siblings, so anything
     // entering before it reaches b, past the one sibling :first-child reaches
@@ -13142,7 +13331,7 @@ test "StyleManager: hit bands: a scoped change drops them" {
         const before = layout.boxTop(last, frame);
         try testing.expectEqual(last, (try doc.hitTestVertical(before + 1, frame)).?);
         try testing.expectEqual(true, sm.hit_bands.complete);
-        const style_version = frame.page_state.style_version;
+        const style_version = frame.page_group.style_version;
 
         switch (step) {
             .insert => {
@@ -13155,7 +13344,7 @@ test "StyleManager: hit bands: a scoped change drops them" {
         }
 
         // Scoped: the styles around it are kept
-        try testing.expectEqual(style_version, frame.page_state.style_version);
+        try testing.expectEqual(style_version, frame.page_group.style_version);
         const after = layout.boxTop(last, frame);
         try testing.expect(after >= before + 20);
         try testing.expectEqual(last, (try doc.hitTestVertical(after + 1, frame)).?);
@@ -13218,7 +13407,7 @@ test "StyleManager: memo: a class that is only an ancestor's drops the subjects 
     try testing.expectEqual(any, sm.class_reach.get("mixed").?.subjects);
     // ... inside :is() too, on the subject
     try testing.expectEqual(any, sm.class_reach.get("pick").?.subjects);
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // The two .fb and what's in them, not the rest of <main>
     var walked = sm.walked;
@@ -13254,7 +13443,7 @@ test "StyleManager: memo: a class that is only an ancestor's drops the subjects 
     try second.setAttribute(comptime .wrap("class"), comptime .wrap("own"), frame);
     try testing.expectEqual(4, sm.walked - walked);
     try testing.expectEqual(true, sm.hasDisplayNone(second));
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 }
 
 test "StyleManager: memo: a class attribute selector repeated is listed once" {
@@ -13318,11 +13507,11 @@ test "StyleManager: memo: a class attribute selector reaches where it sits" {
     // More cached than the walk visits, or dropping costs more than a reset
     _ = sm.hasVisibilityHiddenInherited(section);
     try testing.expectEqual(ClassReach.parent_subtree, sm.class_attribute.?.reach);
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // Present but empty is a change for [class]: i, a later sibling, sees it
     try section.setAttribute(comptime .wrap("class"), comptime .wrap(""), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(i));
     try testing.expectEqual(true, sm.visibility.memo.contains(p));
     try section.removeAttribute(comptime .wrap("class"), frame);
@@ -13345,7 +13534,7 @@ test "StyleManager: memo: changes in a detached tree keep it" {
     _ = try body.appendChild(style_el.asNode(), frame);
     const p = body.firstChild().?.as(Element);
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const layout_version = sm.layoutVersion();
     sm.setCacheLayout(p, .box_width, 10);
 
@@ -13361,7 +13550,7 @@ test "StyleManager: memo: changes in a detached tree keep it" {
     const extra = try doc.createElement("div", null, frame);
     try Frame.parse.htmlAsChildren(frame, extra.asNode(), "<b data-off></b>");
     _ = try card.asNode().appendChild(extra.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(layout_version, sm.layoutVersion());
 
     // Once a detached element is read, a change in its tree drops that
@@ -13370,7 +13559,7 @@ test "StyleManager: memo: changes in a detached tree keep it" {
     try testing.expectEqual(true, sm.visibility.memo.contains(i));
     sm.setCacheLayout(i, .box_width, 50);
     try card.removeAttribute(comptime .wrap("class"), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(layout_version, sm.layoutVersion());
     try testing.expectEqual(false, sm.visibility.memo.contains(i));
     try testing.expectEqual(false, sm.visibility.memo.contains(card));
@@ -13385,7 +13574,7 @@ test "StyleManager: memo: changes in a detached tree keep it" {
     _ = try card.asNode().removeChild(i.asNode(), frame);
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(i));
     _ = try card.asNode().insertBefore(i.asNode(), card.asNode().firstChild(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 
     // Inserted, it's read from the cascade again
     _ = try body.appendChild(card.asNode(), frame);
@@ -13414,7 +13603,7 @@ test "StyleManager: memo: a style attribute write drops what its declarations re
     const p = div.asNode().firstChild().?.as(Element);
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
     _ = sm.geometryProps(div);
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     var layout_version = sm.layoutVersion();
 
     // No memo reads a custom property or a transform
@@ -13450,7 +13639,7 @@ test "StyleManager: memo: a style attribute write drops what its declarations re
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(p));
     try div.removeAttribute(comptime .wrap("style"), frame);
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(p));
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 }
 
 test "StyleManager: memo: :first-child alone reaches the next element" {
@@ -13474,10 +13663,10 @@ test "StyleManager: memo: :first-child alone reaches the next element" {
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(second));
     try testing.expectEqual(SiblingReads{ .next = 1 }, sm.siblings);
 
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const li = try doc.createElement("li", null, frame);
     _ = try ul.insertBefore(li.asNode(), first.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(first));
     // only the next one: second kept its entry
     try testing.expectEqual(true, sm.visibility.memo.contains(second));
@@ -13529,10 +13718,10 @@ test "StyleManager: memo: a sibling's own match changing keeps the styles under 
     try testing.expectEqual(Length{ .value = 7, .unit = .px }, sm.geometryProps(inner).width);
     try testing.expectEqual(SiblingReads{ .next = 1 }, sm.siblings);
 
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const p = try doc.createElement("p", null, frame);
     _ = try div.insertBefore(p.asNode(), first.asNode(), frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(false, sm.geometry.memo.contains(first));
     try testing.expectEqual(true, sm.geometry.memo.contains(inner));
     try testing.expectEqual(Length{ .unit = .px }, sm.geometryProps(first).margin_top);
@@ -13546,9 +13735,9 @@ test "StyleManager: memo: a sibling's own match changing keeps the styles under 
     for ([_]*Node{ html, body, div, p.asNode() }) |node| {
         _ = sm.geometryProps(node.as(Element));
     }
-    const rebuilt = frame.page_state.style_version;
+    const rebuilt = frame.page_group.style_version;
     _ = try div.removeChild(p.asNode(), frame);
-    try testing.expectEqual(rebuilt, frame.page_state.style_version);
+    try testing.expectEqual(rebuilt, frame.page_group.style_version);
     try testing.expectEqual(false, sm.geometry.memo.contains(inner));
     try testing.expectEqual(Length{ .value = 7, .unit = .px }, sm.geometryProps(inner).width);
 }
@@ -13575,10 +13764,10 @@ test "StyleManager: memo: a `+` chain reaches a sibling per hop" {
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(s));
     try testing.expectEqual(SiblingReads{ .next = 2 }, sm.siblings);
 
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     const span = try doc.createElement("span", null, frame);
     _ = try div.insertBefore(span.asNode(), b, frame);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     // two hops from the gap: u's entry went, s kept its own
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(u));
     try testing.expectEqual(true, sm.visibility.memo.contains(s));
@@ -13618,7 +13807,7 @@ test "StyleManager: memo: tree changes between two reads walk once" {
 
     // The first change walks main, ul and its items, the next ones only what
     // they insert, which can bring entries along
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     var walked = sm.walked;
     _ = try ul.appendChild((try doc.createElement("li", null, frame)).asNode(), frame);
     try testing.expectEqual(walked + 6, sm.walked);
@@ -13627,7 +13816,7 @@ test "StyleManager: memo: tree changes between two reads walk once" {
     _ = try ul.removeChild(ul.firstChild().?, frame);
     _ = try ul.lastChild().?.appendChild(detached.asNode(), frame);
     try testing.expectEqual(walked + 2, sm.walked);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(detached));
 
     // Reads fill the memo again: the next change walks ul again
@@ -13638,7 +13827,7 @@ test "StyleManager: memo: tree changes between two reads walk once" {
     walked = sm.walked;
     _ = try ul.appendChild((try doc.createElement("li", null, frame)).asNode(), frame);
     try testing.expect(sm.walked > walked + 1);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 }
 
 test "StyleManager: memo: a tree change moves only its own frame's layout" {
@@ -13675,7 +13864,7 @@ test "StyleManager: memo: an inline write drops only the memos that read it" {
     const div = body.firstChild().?.as(Element);
     const p = div.asNode().firstChild().?.as(Element);
     const style = (try div.getOrCreateStyle(frame)).asCSSStyleDeclaration();
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // A fading slide: its visibility, inherited below it, but no width
     sm.setCacheLayout(div, .box_width, 100);
@@ -13717,7 +13906,7 @@ test "StyleManager: memo: an inline write drops only the memos that read it" {
     try testing.expectEqual(@as(?f64, 100), sm.getCachedLayout(div, .box_width));
 
     // None of it touched another frame's memos
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 }
 
 test "StyleManager: memo: an inherited inline write drops the element's subtree" {
@@ -13738,7 +13927,7 @@ test "StyleManager: memo: an inherited inline write drops the element's subtree"
     const i = p2.asNode().firstChild().?.as(Element);
     const span = div.asNode().nextSibling().?.firstChild().?.as(Element);
     const style = (try div.getOrCreateStyle(frame)).asCSSStyleDeclaration();
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // p2's subtree is never read
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(b));
@@ -13774,7 +13963,7 @@ test "StyleManager: memo: an inherited inline write drops the element's subtree"
     try testing.expectEqual(true, sm.text.memo.contains(b));
     try testing.expectEqual(.uppercase, sm.textTransform(b));
 
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 }
 
 test "StyleManager: memo: an inherited inline write reaches the flat tree" {
@@ -13887,14 +14076,14 @@ test "StyleManager: records: a removed element's slot goes to the next one" {
     const div_slot = div._style_slot;
     const b_slot = b._style_slot;
     try testing.expect(div_slot != 0 and b_slot != 0 and p._style_slot != 0);
-    const next = frame.page_state.next_style_slot;
+    const next = frame.page_group.next_style_slot;
 
     // The whole subtree gives its slots back, and p keeps its own
     _ = try body.removeChild(div.asNode(), frame);
     try testing.expectEqual(0, div._style_slot);
     try testing.expectEqual(0, b._style_slot);
     try testing.expect(p._style_slot != 0);
-    try testing.expectEqual(2, frame.page_state.free_style_slots.items.len);
+    try testing.expectEqual(2, frame.page_group.free_style_slots.items.len);
 
     // The next elements read take them, with nothing of the old ones
     const span = try doc.createElement("span", null, frame);
@@ -13903,7 +14092,7 @@ test "StyleManager: records: a removed element's slot goes to the next one" {
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(span));
     try testing.expect(span._style_slot == div_slot or span._style_slot == b_slot);
     try testing.expectEqual(null, sm.getCachedLayout(span, .box_width));
-    try testing.expectEqual(next, frame.page_state.next_style_slot);
+    try testing.expectEqual(next, frame.page_group.next_style_slot);
 
     // Read while detached, the removed ones claim new slots
     try testing.expectEqual(true, sm.hasVisibilityHiddenInherited(b));
@@ -13939,7 +14128,7 @@ test "StyleManager: records: a group allocates the chunks it reaches" {
     try testing.expectEqual(null, sm.text.memo.chunks.items[0]);
 
     // A style change clears them all at once
-    frame.page_state.style_version += 1;
+    frame.page_group.style_version += 1;
     try testing.expectEqual(false, sm.hasVisibilityHiddenInherited(last));
     try testing.expectEqual(2, sm.visibility.memo.count());
     try testing.expectEqual(false, sm.visibility.memo.contains(div.asNode().firstChild().?.as(Element)));
@@ -14633,7 +14822,7 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
                 kept += 1;
             }
             // From nothing: no style memo either
-            frame.page_state.style_version += 1;
+            frame.page_group.style_version += 1;
             try measure(els.items, &want, frame);
             for (got.items, want.items, 0..) |g, w, i| {
                 if (std.meta.eql(g, w) == false) {
@@ -14690,7 +14879,7 @@ test "StyleManager: memo: a height write moves only what's stacked below it" {
     try testing.expectEqual([_]f64{ 0, 0, 0, 0, 10, 30, 30, 60, 100 }, tops(&els, frame));
     try testing.expectEqual(150, doc.extent().height);
     const layout_bumps = sm.layout_bumps;
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
 
     // c grows: its following siblings (f, h) move, and so does b's (i), since
     // b and a are as tall as their content. Nothing before them moves, nor
@@ -14736,7 +14925,7 @@ test "StyleManager: memo: a height write moves only what's stacked below it" {
 
     // None of it dropped the whole layout memo
     try testing.expectEqual(layout_bumps, sm.layout_bumps);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
 }
 
 test "StyleManager: memo: inherited values, any query order" {
@@ -14805,7 +14994,7 @@ test "StyleManager: memo: a descendant overrides inherited visibility and pointe
     // Deepest first resolves the whole path in one walk; top-down hits the
     // memo one level up each time
     for ([_][4]*Element{ .{ u, s, i, b }, .{ b, i, s, u } }) |order| {
-        frame.page_state.style_version += 1; // drop the memo
+        frame.page_group.style_version += 1; // drop the memo
         for (order) |el| {
             try testing.expectEqual(el == b, sm.isHidden(el, .{ .check_visibility = true }));
             try testing.expectEqual(el == b, sm.hasPointerEventsNone(el));
@@ -14867,7 +15056,7 @@ test "StyleManager: memo: probing a deep tree stays linear" {
     const DEPTH = 1000;
     const top = try buildDivChain(frame, DEPTH);
 
-    frame.page_state.style_version += 1; // drop the memo
+    frame.page_group.style_version += 1; // drop the memo
     const before = sm.visibility.cascades;
     var current: ?*Element = top;
     while (current) |el| {
@@ -15053,11 +15242,11 @@ test "StyleManager: ruleInserted: a content rule keeps the memos" {
 
     // CSS-in-JS inserts its rules one at a time, many of them pseudo-element
     // content
-    const version = frame.page_state.style_version;
+    const version = frame.page_group.style_version;
     _ = try sheet.insertRule(".a::before { content: \"\" }", 1, frame);
     _ = try sheet.insertRule(".a { content: \"second\" }", 2, frame);
     try testing.expectEqual(false, sm.dirty);
-    try testing.expectEqual(version, frame.page_state.style_version);
+    try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectString("\"second\"", sm.contentValue(a).?);
 }
 

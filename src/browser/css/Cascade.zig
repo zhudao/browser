@@ -304,7 +304,7 @@ fn sheetWinner(self: *Cascade, el: *Element, id: properties.Id, style_manager: *
 // maches. The tree changing (dom_version, parser_inserts). What the StyleManager
 // reads (style_version) and our own cascade-specific version.
 fn matchVersion(page: *const Page) usize {
-    return page.state.dom_version +% page.state.parser_inserts +% page.state.style_version +% page.state.cascade_version;
+    return page.group.dom_version +% page.group.parser_inserts +% page.group.style_version +% page.group.cascade_version;
 }
 
 const Lookup = struct {
@@ -605,6 +605,10 @@ fn collectCompoundAttributeNames(arena: Allocator, index: *Index, compound: Sele
             .pseudo_class => |pseudo| switch (pseudo) {
                 .not, .is, .where, .has => |selectors| selectors,
                 .nth_child_of, .nth_last_child_of => |of| of.selectors,
+                .host_matching => |argument| {
+                    try collectCompoundAttributeNames(arena, index, argument);
+                    continue;
+                },
                 else => {
                     for (StyleManager.pseudoClassAttributes(pseudo)) |name| {
                         try index.attribute_names.put(arena, name, {});
@@ -640,6 +644,10 @@ test "Cascade: getComputedStyle reads the sheets" {
 
 test "Cascade: shadow tree scoping" {
     try testing.htmlRunner("shadowroot/style_scoping.html", .{ .experimental_features = .{ .computedstyle = true } });
+}
+
+test "Cascade: adopted style sheets" {
+    try testing.htmlRunner("css/adopted_style_sheets.html", .{ .experimental_features = .{ .computedstyle = true } });
 }
 
 test "Cascade: shadow trees with the same rules at other urls" {

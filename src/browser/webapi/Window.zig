@@ -23,7 +23,7 @@ const Notification = @import("../../Notification.zig");
 
 const js = @import("../js/js.zig");
 const URL = @import("../URL.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 
 const Console = @import("Console.zig");
@@ -120,9 +120,9 @@ _closed: bool = false,
 // Popup name (owned by page.arena)
 _name: []const u8 = "",
 
-pub fn deinit(self: *Window, page: *Page) void {
-    self._document.deinit(page);
-    self._location.releaseRef(page);
+pub fn deinit(self: *Window, group: *PageGroup) void {
+    self._document.deinit(group);
+    self._location.releaseRef(group);
 }
 
 pub fn asEventTarget(self: *Window) *EventTarget {
@@ -514,7 +514,19 @@ fn cancelIdleCallback(self: *Window, id: u32) void {
     self._timers.clear(id);
 }
 
+// JS's reportError(e), and any exception without a throw site to read: the
+// location comes from the value (see js.Thrown.errorLocation).
 pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
+    return self.reportException(.{ .value = err }, frame);
+}
+
+// HTML's "report an exception".
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
+// When muted, the page only sees "Script error.", with no location or error
+// object. Our log and the CDP notification still get the real details.
+pub fn reportException(self: *Window, thrown: js.Thrown, frame: *Frame) !void {
+    const err = thrown.value;
+
     // Per spec's "in error reporting mode": an exception thrown while an
     // error is being reported (e.g. by an "error" listener) is not reported
     // again, which would otherwise recurse without bound.
@@ -529,15 +541,17 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     frame.js.call_depth = call_depth + 1;
     defer frame.js.call_depth = call_depth;
 
-    frame.page.recordJsError(error.JsException);
-    frame.page.status.noteException(err.toStringSlice() catch "");
+    const message = err.toStringSlice() catch "Unknown error";
 
-    const location = err.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
+    frame.page.recordJsError(error.JsException);
+    frame.page.status.noteException(message);
+
+    const location = thrown.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
 
     const target = self.asEventTarget();
     if (!frame._event_manager.hasDirectListeners(target, "error")) {
         log.warn(.page_error, "uncaught exception", .{
-            .message = err.toStringSlice() catch "Unknown error",
+            .message = message,
             .url = location.url,
             .line = location.line,
             .column = location.column,
@@ -549,9 +563,17 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     self._reporting_error = true;
     defer self._reporting_error = false;
 
-    const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), .{
+    const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), if (location.muted) .{
+        .@"error" = null,
+        .message = "Script error.",
+        .filename = "",
+        .lineno = 0,
+        .colno = 0,
+        .bubbles = false,
+        .cancelable = true,
+    } else .{
         .@"error" = try err.persist(),
-        .message = err.toStringSlice() catch "Unknown error",
+        .message = message,
         .filename = location.url,
         .lineno = location.line,
         .colno = location.column,
@@ -561,7 +583,7 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
 
     const event = error_event.asEvent();
     event.acquireRef();
-    defer event.releaseRef(frame.page);
+    defer event.releaseRef(frame.page_group);
 
     // window.onerror is called with the event's fields (see Listener.run).
     try frame._event_manager.dispatchDirect(target, event, .{
@@ -570,11 +592,12 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     });
 
     if (!event._prevent_default) {
+        // From err and location, not error_event, which may be muted.
         log.warn(.page_error, "uncaught exception", .{
-            .message = error_event._message,
-            .url = error_event._filename,
-            .line = error_event._line_number,
-            .column = error_event._column_number,
+            .message = message,
+            .url = location.url,
+            .line = location.line,
+            .column = location.column,
         });
         notifyExceptionThrown(err, location, .exception, frame);
     }
@@ -603,7 +626,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
     // common probes
     const pseudo = Element.PseudoElement.parse(pseudo_element orelse "");
     const page = frame.page;
-    const gop = try page.state.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
+    const gop = try page.group.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
     if (!gop.found_existing) {
         if (pseudo == .other) {
             log.debug(.not_implemented, "window.GetComputedStyle", .{ .pseudo_element = pseudo_element.? });
@@ -1062,7 +1085,7 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, promise: js.Pr
     }, frame.page)).asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(frame.page);
+    defer event.releaseRef(frame.page_group);
 
     try frame._event_manager.dispatchDirect(target, event, .{ .context = "window.unhandledrejection" });
     return event._prevent_default;

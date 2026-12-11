@@ -29,6 +29,8 @@ const Sanitizer = @import("Sanitizer.zig");
 const EventTarget = @import("EventTarget.zig");
 const DocumentFragment = @import("DocumentFragment.zig");
 const StyleSheetList = @import("css/StyleSheetList.zig");
+const CSSStyleSheet = @import("css/CSSStyleSheet.zig");
+const AdoptedStyleSheets = @import("css/AdoptedStyleSheets.zig");
 
 const ShadowRoot = @This();
 
@@ -63,9 +65,9 @@ _serializable: bool,
 _declarative: bool,
 _available_to_internals: bool = false,
 _ids: IdMap,
-_adopted_style_sheets: ?js.Object.Global = null,
+_adopted_style_sheets: AdoptedStyleSheets = .{},
 _style_sheets: ?*StyleSheetList = null,
-_order: u32, // PageState.next_shadow_root_order when it was attached
+_order: u32, // PageGroup.next_shadow_root_order when it was attached
 
 pub fn init(host: *Element, opts: AttachOptions, frame: *Frame) !*ShadowRoot {
     return frame._factory.documentFragment(host.getDocument(frame), ShadowRoot{
@@ -79,8 +81,8 @@ pub fn init(host: *Element, opts: AttachOptions, frame: *Frame) !*ShadowRoot {
         ._declarative = opts.declarative,
         ._ids = .init(frame.page_arena),
         ._order = blk: {
-            const order = frame.page_state.next_shadow_root_order;
-            frame.page_state.next_shadow_root_order +%= 1;
+            const order = frame.page_group.next_shadow_root_order;
+            frame.page_group.next_shadow_root_order +%= 1;
             break :blk order;
         },
     });
@@ -156,17 +158,11 @@ pub fn getStyleSheets(self: *ShadowRoot, frame: *Frame) !*StyleSheetList {
 }
 
 fn getAdoptedStyleSheets(self: *ShadowRoot, frame: *Frame) !js.Object.Global {
-    if (self._adopted_style_sheets) |ass| {
-        return ass;
-    }
-    const js_arr = frame.js.local.?.newArray(0);
-    const js_obj = js_arr.toObject();
-    self._adopted_style_sheets = try js_obj.persist();
-    return self._adopted_style_sheets.?;
+    return self._adopted_style_sheets.get(frame);
 }
 
-fn setAdoptedStyleSheets(self: *ShadowRoot, sheets: js.Object) !void {
-    self._adopted_style_sheets = try sheets.persist();
+fn setAdoptedStyleSheets(self: *ShadowRoot, sheets: []const *CSSStyleSheet, frame: *Frame) !void {
+    return self._adopted_style_sheets.set(sheets, self._host.getDocument(frame), frame);
 }
 
 fn elementFromPoint(self: *ShadowRoot, x: f64, y: f64, frame: *Frame) !?*Element {
