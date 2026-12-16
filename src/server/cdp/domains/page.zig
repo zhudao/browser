@@ -79,9 +79,10 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .getLayoutMetrics => return getLayoutMetrics(cmd),
         .handleJavaScriptDialog => return handleJavaScriptDialog(cmd),
         .setDocumentContent => return setDocumentContent(cmd),
-        // CSP isn't enforced, headless pages are all in front, and no file
-        // chooser ever opens: each of these already holds.
-        .setBypassCSP, .bringToFront, .setInterceptFileChooserDialog => return cmd.sendResult(null, .{}),
+        .setInterceptFileChooserDialog => return setInterceptFileChooserDialog(cmd),
+        // CSP isn't enforced, and headless pages are all in front: each of
+        // these already holds.
+        .setBypassCSP, .bringToFront => return cmd.sendResult(null, .{}),
     }
 }
 
@@ -1061,10 +1062,54 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
 
     try sendPageEvent(target, "Page.javascriptDialogOpening", .{
         .url = event.url,
+        .frameId = &id.toFrameId(event.frame_id),
         .message = event.message,
         .type = event.dialog_type,
         .hasBrowserHandler = false,
         .defaultPrompt = "",
+    });
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setInterceptFileChooserDialog
+// With `cancel`, Chrome also cancels the chooser; there's none to cancel here.
+fn setInterceptFileChooserDialog(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        enabled: bool,
+        cancel: bool = false,
+    })) orelse return error.InvalidParams;
+    // Before a page exists there's nothing to intercept yet: accepted, as
+    // Chrome does.
+    if (cmd.target()) |target| {
+        target.intercept_file_chooser = params.enabled;
+    } else |_| {}
+    return cmd.sendResult(null, .{});
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-fileChooserOpened
+pub fn fileChooserOpening(target: *CDP.Target, event: *const Notification.FileChooserOpening) !void {
+    if (target.intercept_file_chooser == false) {
+        return;
+    }
+    const node = try target.node_registry.register(event.input);
+    try sendPageEvent(target, "Page.fileChooserOpened", .{
+        .frameId = &id.toFrameId(event.frame_id),
+        .mode = if (event.multiple) "selectMultiple" else "selectSingle",
+        .backendNodeId = node.id,
+    });
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogClosed
+// Sent right after Page.javascriptDialogOpening: our dialogs don't wait for
+// Page.handleJavaScriptDialog, so the dialog is already closed.
+pub fn javascriptDialogClosed(target: *CDP.Target, event: *const Notification.JavascriptDialogClosed) !void {
+    if (target.session_id == null) {
+        return;
+    }
+
+    try sendPageEvent(target, "Page.javascriptDialogClosed", .{
+        .frameId = &id.toFrameId(event.frame_id),
+        .result = event.result,
+        .userInput = event.user_input orelse "",
     });
 }
 
@@ -1367,6 +1412,94 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
 }
 
 const testing = @import("../testing.zig");
+const Event = @import("../../../browser/webapi/Event.zig");
+
+test "cdp.page: fileChooserOpened for the file inputs the user clicks" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-F", .url = "cdp/file_chooser.html", .target_id = "FID-000000000X".* });
+    const target = try testing.firstTarget(bc);
+    const frame = target.mainFrame().?;
+
+    const click = struct {
+        fn at(c: anytype, msg_id: usize, y: f64) !void {
+            try c.processMessage(.{ .id = msg_id, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mousePressed", .x = 100, .y = y, .button = "left", .clickCount = 1 } });
+            try c.processMessage(.{ .id = msg_id + 1, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mouseReleased", .x = 100, .y = y, .button = "left", .clickCount = 1 } });
+        }
+    }.at;
+    const backendNodeId = struct {
+        fn of(t: *CDP.Target, f: *Frame, el_id: []const u8) !u32 {
+            const el = f.window._document.getElementById(el_id) orelse return error.NotFound;
+            return (try t.node_registry.register(el.asNode())).id;
+        }
+    }.of;
+
+    // Without interception, a click sends nothing.
+    try click(&ctx, 1, 15);
+
+    try ctx.processMessage(.{ .id = 3, .method = "Page.setInterceptFileChooserDialog", .params = .{ .enabled = true } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+
+    // A script's click() isn't the user's: nothing.
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("document.getElementById('one').click()", null);
+    }
+    // Nor are its listeners for the page's own trusted events, or for the
+    // pointer moving: nothing.
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\window.picked = [];
+            \\for (const type of ['DOMContentLoaded', 'mousemove']) {
+            \\  document.addEventListener(type, () => {
+            \\    picked.push(type);
+            \\    document.getElementById('one').click();
+            \\  }, { once: true });
+            \\}
+        , null);
+        const event = try Event.initTrusted(.wrap("DOMContentLoaded"), .{ .bubbles = true }, frame.page);
+        try frame._event_manager.dispatch(frame.document.asEventTarget(), event);
+        try ctx.processMessage(.{ .id = 17, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mouseMoved", .x = 100, .y = 300 } });
+        try testing.expectEqual("DOMContentLoaded,mousemove", try (try ls.local.compileAndRun("picked.join()", null)).toStringSlice());
+    }
+    // A disabled input: nothing.
+    try click(&ctx, 4, 215);
+
+    try click(&ctx, 6, 15);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .frameId = &id.toFrameId(frame._frame_id), .mode = "selectSingle", .backendNodeId = try backendNodeId(target, frame, "one") }, .{ .session_id = "SID-X" });
+    try click(&ctx, 8, 65);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .mode = "selectMultiple", .backendNodeId = try backendNodeId(target, frame, "many") }, .{ .session_id = "SID-X" });
+    // Its label, and a button whose listener clicks a hidden input
+    try click(&ctx, 10, 115);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .mode = "selectSingle", .backendNodeId = try backendNodeId(target, frame, "hidden") }, .{ .session_id = "SID-X" });
+    try click(&ctx, 12, 165);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .mode = "selectSingle", .backendNodeId = try backendNodeId(target, frame, "hidden2") }, .{ .session_id = "SID-X" });
+
+    var opened: usize = 0;
+    for (ctx.received.items) |msg| {
+        const method = msg.object.get("method") orelse continue;
+        if (std.mem.eql(u8, method.string, "Page.fileChooserOpened")) opened += 1;
+    }
+    try testing.expectEqual(4, opened);
+
+    // Interception off again: nothing.
+    try ctx.processMessage(.{ .id = 14, .method = "Page.setInterceptFileChooserDialog", .params = .{ .enabled = false } });
+    try ctx.expectSentResult(null, .{ .id = 14 });
+    try click(&ctx, 15, 15);
+    try ctx.expectSentResult(null, .{ .id = 16 });
+    opened = 0;
+    for (ctx.received.items) |msg| {
+        const method = msg.object.get("method") orelse continue;
+        if (std.mem.eql(u8, method.string, "Page.fileChooserOpened")) opened += 1;
+    }
+    try testing.expectEqual(4, opened);
+}
 
 test "cdp.page: close detaches the target like Target.closeTarget" {
     var ctx = try testing.context();
@@ -3721,4 +3854,63 @@ test "cdp.page: Page events reach the other sessions that enabled Page" {
         const session_id = msg.object.get("sessionId") orelse continue;
         try testing.expect(std.mem.eql(u8, session_id.string, "SID-OFF") == false or msg.object.get("method") == null);
     }
+}
+
+test "cdp.page: javascriptDialogClosed follows each dialog with its answer" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-X", .url = "cdp/dialog.html" });
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
+    const frame_id = id.toFrameId(frame._frame_id);
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // No answer saved: confirm() gets false.
+    try ls.local.eval("confirm('c1')", null);
+    try expectDialogEvents(&ctx, &frame_id, "c1", false, "");
+
+    try ctx.processMessage(.{ .id = 1, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true } });
+    try ls.local.eval("confirm('c2')", null);
+    try expectDialogEvents(&ctx, &frame_id, "c2", true, "");
+
+    try ctx.processMessage(.{ .id = 2, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true, .promptText = "typed" } });
+    try ls.local.eval("prompt('p1', 'default')", null);
+    try expectDialogEvents(&ctx, &frame_id, "p1", true, "typed");
+
+    // Accepted without promptText: prompt() returns its default text.
+    try ctx.processMessage(.{ .id = 3, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true } });
+    try ls.local.eval("prompt('p2', 'default')", null);
+    try expectDialogEvents(&ctx, &frame_id, "p2", true, "default");
+
+    try ls.local.eval("prompt('p3', 'default')", null);
+    try expectDialogEvents(&ctx, &frame_id, "p3", false, "");
+
+    try ctx.processMessage(.{ .id = 4, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true } });
+    try ls.local.eval("alert('a1')", null);
+    try expectDialogEvents(&ctx, &frame_id, "a1", true, "");
+}
+
+// The dialog's two events are the last messages sent: opening, then closed.
+fn expectDialogEvents(ctx: *testing.TestContext, frame_id: []const u8, message: []const u8, result: bool, user_input: []const u8) !void {
+    // Waits for the opening event, which also reads the closed one.
+    try ctx.expectSentEvent("Page.javascriptDialogOpening", .{ .message = message }, .{ .session_id = "SID-X" });
+    const received = ctx.received.items;
+    try testing.expect(received.len >= 2);
+
+    const opening = received[received.len - 2].object;
+    try testing.expectEqualSlices(u8, "Page.javascriptDialogOpening", opening.get("method").?.string);
+    const opening_params = opening.get("params").?.object;
+    try testing.expectEqualSlices(u8, message, opening_params.get("message").?.string);
+    try testing.expectEqualSlices(u8, frame_id, opening_params.get("frameId").?.string);
+
+    const closed = received[received.len - 1].object;
+    try testing.expectEqualSlices(u8, "Page.javascriptDialogClosed", closed.get("method").?.string);
+    try testing.expectEqualSlices(u8, "SID-X", closed.get("sessionId").?.string);
+    const params = closed.get("params").?.object;
+    try testing.expectEqualSlices(u8, frame_id, params.get("frameId").?.string);
+    try testing.expectEqual(result, params.get("result").?.bool);
+    try testing.expectEqualSlices(u8, user_input, params.get("userInput").?.string);
 }
