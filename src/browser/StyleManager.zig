@@ -2601,6 +2601,22 @@ const BoxScope = struct {
     }
 };
 
+// The node placed after `node` among `parent`'s children.
+fn nextInFlow(self: *StyleManager, node: *Node, parent: *Element) ?*Node {
+    const entry = self.layout_memo.map.getPtr(parent) orelse return node.flatNextSibling(self.frame);
+    if (entry.marks.walks_through == false) {
+        return node.flatNextSibling(self.frame);
+    }
+    return self.nextThrough(node, parent);
+}
+
+fn nextThrough(self: *StyleManager, node: *Node, parent: *Element) ?*Node {
+    // A none (a hidden slot can have a contents box) has no children placed:
+    // going through it only drops what isn't there
+    const through = if (node.is(Element)) |el| self.generatesBox(el) == false else false;
+    return @import("layout.zig").flowNext(node, parent, through, self.frame);
+}
+
 // `parent`'s children from `index` on, `next` being the first of them, are
 // no longer placed. Their offsets go with it: an element inserted before
 // one moves it to another index, and `placed` growing back over its old
@@ -2621,12 +2637,15 @@ fn forgetOffsetsFrom(self: *StyleManager, parent: *Element, index: u32, next: ?*
             self.flow_resume = null;
         }
     }
+    // Each of the `stale` positions was an element's that layout has seen. They
+    // include a display: contents child's children, where layout walked through
+    // one (see nextInFlow).
+    const walks_through = entry.marks.walks_through;
     var sibling = next;
-    while (sibling) |s| : (sibling = s.flatNextSibling(self.frame)) {
+    while (sibling) |s| : (sibling = if (walks_through) self.nextThrough(s, parent) else s.flatNextSibling(self.frame)) {
         const el = s.is(Element) orelse continue;
-        if (memo.map.getPtr(el)) |e| {
-            e.drop(.offset);
-        }
+        const e = memo.map.getPtr(el) orelse continue;
+        e.drop(.offset);
         stale -= 1;
         if (stale == 0) {
             return;
@@ -2639,7 +2658,7 @@ fn forgetOffsetsFrom(self: *StyleManager, parent: *Element, index: u32, next: ?*
 // Their later siblings move, `parent` and its auto-height ancestors grow or
 // shrink, and so on up. Widths flow the other way, so only the ancestors'
 // content widths can change: unless one of them sizes other boxes by its
-// content (see Entry.sizes_others). Then every width under the topmost one
+// content (see Entry.Marks.sizes_others). Then every width under the topmost one
 // that does goes, and with them the heights there (text wraps at them) and
 // the offsets those place.
 fn boxesMoved(self: *StyleManager, parent: *Element, index: ?u32, at: ?*Node) bool {
@@ -2653,7 +2672,7 @@ fn boxesMoved(self: *StyleManager, parent: *Element, index: ?u32, at: ?*Node) bo
     while (true) {
         var entry_: ?*LayoutMemo.Entry = null;
         if (memo.map.getPtr(el)) |entry| {
-            if (entry.sizes_others) {
+            if (entry.marks.sizes_others) {
                 sizing = el;
             }
             if (from) |i| {
@@ -2690,7 +2709,7 @@ fn boxesMoved(self: *StyleManager, parent: *Element, index: ?u32, at: ?*Node) bo
                 // el stays put, the siblings after it don't
                 if (entry.get(.offset) != null) {
                     from = entry.position + 1;
-                    first = el.asNode().flatNextSibling(self.frame);
+                    first = if (el.asNode().flatTreeParentElement(self.frame)) |up| self.nextInFlow(el.asNode(), up) else null;
                 }
             }
         }
@@ -2774,7 +2793,7 @@ fn dropLayout(self: *StyleManager, root: *Node, dropped: Dropped) void {
                 inline for (.{ .box_width, .content_width, .full_content_width, .min_content_width, .scrollable_content_width, .row_fit, .grow_share }) |kind| {
                     entry.drop(kind);
                 }
-                entry.sizes_others = false;
+                entry.marks.sizes_others = false;
             }
             if (dropped.heights) {
                 // The heights go, and the offsets they place, with the
@@ -2786,7 +2805,7 @@ fn dropLayout(self: *StyleManager, root: *Node, dropped: Dropped) void {
                     entry.drop(.offset);
                 }
                 entry.placed = 0;
-                entry.height_reads_width = false;
+                entry.marks.height_reads_width = false;
                 entry.forgetHeights();
             }
         }
@@ -2810,12 +2829,12 @@ fn dropLayout(self: *StyleManager, root: *Node, dropped: Dropped) void {
 }
 
 // Whether a cached height under root wrapped text at a computed width
-// (Entry.height_reads_width): dropping the widths there drops it too.
+// (Entry.Marks.height_reads_width): dropping the widths there drops it too.
 fn heightsReadWidths(self: *StyleManager, root: *Node) bool {
     var tw = TreeWalker.Full.Elements.init(root, .{});
     while (tw.next()) |el| {
         if (self.layout_memo.map.getPtr(el)) |entry| {
-            if (entry.height_reads_width) {
+            if (entry.marks.height_reads_width) {
                 return true;
             }
         }
@@ -3657,14 +3676,16 @@ fn heightWritten(self: *StyleManager, el: *Element) void {
             return;
         };
         if (index) |i| {
-            self.forgetOffsetsFrom(parent, i + 1, child.asNode().flatNextSibling(self.frame));
+            self.forgetOffsetsFrom(parent, i + 1, self.nextInFlow(child.asNode(), parent));
         }
         entry.drop(.content_height);
         if (entry.heights.sizes_items) {
             self.itemsResized(parent);
         }
-        // html and body take the document's height, so they never stop it
-        if (parent.isRootContainer() == false and (entry.fixedHeight() or parent.getElementAxis(self.frame, .height).explicit)) {
+        // html and body take the document's height, so they never stop it,
+        // nor does a display: contents parent: its children are its box
+        // parent's (see layout.throughBox)
+        if (parent.isRootContainer() == false and self.generatesBox(parent) and (entry.fixedHeight() or parent.getElementAxis(self.frame, .height).explicit)) {
             return;
         }
         self.boxHeightChanged(parent, entry);
@@ -4485,6 +4506,29 @@ pub fn hasDisplayContents(self: *StyleManager, el: *Element) bool {
     return self.generatesBox(el) == false;
 }
 
+/// Whether a block flow goes through el to its children, in its place.
+pub noinline fn flowsThrough(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.generatesBox(el) == false;
+}
+
+/// Whether parent's block flow went through a display: contents child (see
+/// Entry.Marks.walks_through)
+pub fn walksThrough(self: *StyleManager, parent: *Element) bool {
+    const memo = self.freshLayoutMemo() orelse return false;
+    const entry = memo.map.getPtr(parent) orelse return false;
+    return entry.marks.walks_through;
+}
+
+/// parent's block flow went through a display: contents child (see
+/// Entry.Marks.walks_through)
+pub fn setWalksThrough(self: *StyleManager, parent: *Element) void {
+    _ = self.freshLayoutMemo() orelse return;
+    const entry = self.layoutEntry(parent) orelse return;
+    entry.marks.walks_through = true;
+}
+
 /// Own property, not inherited; honors the UA hidden-element rules.
 pub fn display(self: *StyleManager, el: *Element) Display {
     self.assertOwns(el);
@@ -4915,7 +4959,8 @@ pub const WidthSizing = union(enum) {
     percent: Percent, // Of the containing block
     fill, // The containing block's width
     grow, // A flex item that grows
-    shrink, // Shrink-to-fit its content
+    shrink, // Shrink-to-fit its content, no wider than the space it has
+    intrinsic, // min-, max- or fit-content: its content's width, whatever the space
     contents, // display: contents  generates no box
 };
 
@@ -4936,7 +4981,7 @@ pub fn widthSizing(self: *StyleManager, el: *Element) WidthSizing {
         return .{ .fixed = @max(0, px) };
     }
     if (width.unit == .content) {
-        return .shrink;
+        return .intrinsic;
     }
     if (vis.position.outOfFlow()) {
         // Pinned on both sides, it stretches between them (CSS 2 §10.3.7).
@@ -5983,19 +6028,28 @@ const LayoutMemo = struct {
         // In a wrapping grid, the column the offset's row puts it at
         column: u16 = 0,
 
-        // A width cached on another element reads this one's content or
-        // children: a box sized by its content sizes the boxes inside it, a
-        // flex row's items size each other. A change under it can't keep
-        // the widths (see boxesMoved).
-        sizes_others: bool = false,
-        // Its content height wraps text at its computed width: dropping that
-        // width drops the heights too (see dropLayout)
-        height_reads_width: bool = false,
+        marks: Marks = .{},
         // How its height flows down to the boxes under it (see heightWritten)
         heights: Heights = .{},
         // What its box parent makes of its height (see flexHeight): what it
         // depends on moves or restyles the element, which drops the entry
         flex: FlexHeight = .unknown,
+
+        // One byte: the entry is at its size budget
+        const Marks = packed struct(u8) {
+            // A width cached on another element reads this one's content or
+            // children: a box sized by its content sizes the boxes inside it,
+            // a flex row's items size each other. A change under it can't
+            // keep the widths (see boxesMoved).
+            sizes_others: bool = false,
+            // Its content height wraps text at its computed width: dropping
+            // that width drops the heights too (see dropLayout)
+            height_reads_width: bool = false,
+            // Its block flow went through a display: contents child to that
+            // one's children, which take positions after it (see nextInFlow)
+            walks_through: bool = false,
+            _: u5 = 0,
+        };
 
         const Heights = packed struct(u8) {
             // A wrapping flex row whose items' offsets layout.zig placed on
@@ -6218,11 +6272,11 @@ pub fn setCacheItemHeight(self: *StyleManager, el: *Element, height: f64, conten
 }
 
 /// el's content height wraps text at its computed width (see
-/// Entry.height_reads_width).
+/// Entry.Marks.height_reads_width).
 pub fn setHeightReadsWidth(self: *StyleManager, el: *Element) void {
     _ = self.freshLayoutMemo() orelse return;
     if (self.layoutEntry(el)) |entry| {
-        entry.height_reads_width = true;
+        entry.marks.height_reads_width = true;
     } else {
         // Can't be remembered: the next change drops everything
         self.unscoped_sizing = true;
@@ -6242,11 +6296,11 @@ pub fn setWrapsItems(self: *StyleManager, el: *Element) void {
 }
 
 /// A width being cached reads el's content, or its children (see
-/// Entry.sizes_others).
+/// Entry.Marks.sizes_others).
 pub fn setSizesOthers(self: *StyleManager, el: *Element) void {
     _ = self.freshLayoutMemo() orelse return;
     if (self.layoutEntry(el)) |entry| {
-        entry.sizes_others = true;
+        entry.marks.sizes_others = true;
     } else {
         // Can't be remembered: the next change drops everything
         self.unscoped_sizing = true;
@@ -6629,7 +6683,7 @@ fn freshLayoutMemo(self: *StyleManager) ?*LayoutMemo {
 }
 
 /// Callers must have run rebuildIfDirty, which resets the memo.
-fn visibilityProps(self: *StyleManager, el: *Element) Visibility.Computed {
+noinline fn visibilityProps(self: *StyleManager, el: *Element) Visibility.Computed {
     return self.visibility.inheritedProps(self.arena.allocator(), el, self.frame);
 }
 
@@ -7916,10 +7970,9 @@ pub fn unwrapWhere(selector: Selector.Selector) Selector.Selector {
 }
 
 /// Returns the best bucket key for a compound selector, or null if the
-/// selector should be skipped: a pseudo-element, or `:focus` / `:target` on
-/// the subject. `:focus-within` is kept. A focus move already drops what it
-/// reaches, and the subject has to match it for the rule to apply. The parser
-/// already dropped the ones that can never match (active, visited, etc.)
+/// selector should be skipped: a pseudo-element, or one the parser marked as
+/// never matching (active, visited, etc.). `:focus`, `:focus-within` and
+/// `:target` are kept: a focus move or fragment change drops what they reach.
 /// Priority: id > class > tag > other
 pub fn getBucketKey(compound: Selector.Compound) ?BucketKey {
     var best_key: BucketKey = .other;
@@ -7935,14 +7988,12 @@ pub fn getBucketKey(compound: Selector.Compound) ?BucketKey {
             },
             .pseudo_class => |pc| {
                 switch (pc) {
-                    // A rule whose subject is one of these is never bucketed.
-                    .focus, .target => return null,
                     // The element _has_ to match the argument, so we can key
                     // this to whatever the argument's subject requires. A list
                     // (`:where(.a, .b)`) doesn't have to match any, so that
                     // always lands in .other
                     .where, .is => |list| if (list.len == 1) {
-                        // An argument we'd skip (`:where(.a:focus)`) gives no key
+                        // An argument we'd skip gives no key
                         const inner = getBucketKey(list[0].rightmost()) orelse continue;
                         best_key = best_key.orBetter(inner);
                     },
@@ -9767,6 +9818,16 @@ const Geometry = struct {
             .iframe => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true }),
             .img, .video => {
                 dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true });
+                // A loaded image's natural ratio, which `auto` prefers to a
+                // declared one, and to the attributes' (CSS Sizing 4 §5.1)
+                if (p.aspect_ratio_auto) {
+                    if (el.is(Element.Html.Image)) |img| {
+                        if (img._natural_width > 0 and img._natural_height > 0) {
+                            p.aspect_ratio = .{ .width = @floatFromInt(img._natural_width), .height = @floatFromInt(img._natural_height) };
+                            return;
+                        }
+                    }
+                }
                 // Both, as numbers, map to `aspect-ratio: auto w / h`
                 if (priorities.get(.aspect_ratio) != 0) {
                     return;
@@ -12012,6 +12073,12 @@ test "StyleManager: stylesheet :scope is the root element" {
     try testing.htmlRunner("css/scope_pseudo.html", .{});
 }
 
+test "StyleManager: :focus, :focus-within and :target on the subject" {
+    try testing.htmlRunner("css/focus_within.html", .{});
+    try testing.htmlRunner("css/focus_subject.html", .{});
+    try testing.htmlRunner("css/target_subject.html", .{});
+}
+
 test "StyleManager: position" {
     try testing.htmlRunner("css/position.html", .{});
 }
@@ -12279,8 +12346,13 @@ test "StyleManager: placeSelector: keys inside a single-argument :where/:is" {
         .{ ":where([data-x])", .other },
         .{ ":where(.a, .b)", .other },
         .{ ":not(.a)", .other },
-        .{ ":where(.a:focus)", .other },
-        // :focus-within on the subject is filed, keyed like any other compound
+        // :focus, :focus-within and :target on the subject are filed, keyed
+        // like any other compound
+        .{ ":where(.a:focus)", .{ .subject = .{ .class = "a" } } },
+        .{ ":where(.a):focus", .{ .subject = .{ .class = "a" } } },
+        .{ "input:focus", .{ .subject = .{ .tag = .input } } },
+        .{ "#here:target", .{ .subject = .{ .id = "here" } } },
+        .{ ":target", .other },
         .{ ":where(.a:focus-within)", .{ .subject = .{ .class = "a" } } },
         .{ "#wide:focus-within", .{ .subject = .{ .id = "wide" } } },
         .{ "div:focus-within", .{ .subject = .{ .tag = .div } } },
@@ -12291,12 +12363,6 @@ test "StyleManager: placeSelector: keys inside a single-argument :where/:is" {
         const selectors = try SelectorParser.parseList(arena, case[0]);
         try testing.expectEqual(case[1], placeSelector(unwrapWhere(selectors[0])).?);
     }
-
-    // :focus or :target on the subject still skips the rule
-    const focus = try SelectorParser.parseList(arena, ":where(.a):focus");
-    try testing.expectEqual(null, placeSelector(unwrapWhere(focus[0])));
-    const target = try SelectorParser.parseList(arena, "#here:target");
-    try testing.expectEqual(null, placeSelector(unwrapWhere(target[0])));
 }
 
 test "StyleManager: :has only counts the authored relative selector" {
@@ -12961,8 +13027,7 @@ test "StyleManager: memo: a focus move drops what :focus and :focus-within reach
     _ = try html.appendChild(body, frame);
     try Frame.parse.htmlAsChildren(frame, body, "<div><span><input></span><p class=a></p></div><section><input><b></b></section><aside><u></u><u></u><u></u><u></u><u></u><u></u><u></u><u></u></aside>");
     const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
-    // A rule whose subject is :focus is never bucketed: it reads nothing
-    try style_el.asNode().setTextContent("input:focus { display: none } .a { visibility: hidden }", frame);
+    try style_el.asNode().setTextContent(".a { visibility: hidden }", frame);
     _ = try body.appendChild(style_el.asNode(), frame);
     const div = body.firstChild().?;
     const first = div.firstChild().?.firstChild().?.as(Element);
