@@ -51,6 +51,7 @@ const CSSStyleSheet = @import("webapi/css/CSSStyleSheet.zig");
 const log = lp.log;
 const String = lp.String;
 const Allocator = std.mem.Allocator;
+const isAllWhitespace = @import("../string.zig").isAllWhitespace;
 
 // Tracks the CSS properties the renderless layout acts on (display, visibility,
 // opacity, pointer-events, overflow, width, height) and text-transform, which
@@ -4656,6 +4657,40 @@ pub fn zIndex(self: *StyleManager, el: *Element) ZIndex {
     return self.geometry.ownProp(self.arena.allocator(), el, "z_index", self.frame);
 }
 
+// When `el`, a box that isn't positioned, paints in its flow, and whether its
+// subtree does with it. A block in an inline box is a block.
+fn paintPhase(self: *StyleManager, el: *Element) struct { PaintOrder.Phase, bool } {
+    const vis = self.visibilityProps(el);
+    if (vis.item_of != .none) {
+        return .{ .@"inline", true };
+    }
+    if (vis.floated) {
+        return .{ .float, true };
+    }
+    return switch (vis.box) {
+        .atomic_inline => .{ .@"inline", true },
+        .inline_level => .{ .@"inline", el.getTag().isReplacedOrControl() },
+        .contents => .{ .@"inline", false },
+        .block_level, .table, .table_row, .table_row_group, .table_cell => .{ .block, false },
+    };
+}
+
+// The phase of `el`'s own box.
+fn ownPaintPhase(self: *StyleManager, el: *Element) PaintOrder.Phase {
+    const phase, const is_unit = self.paintPhase(el);
+    if (phase != .@"inline" or is_unit) {
+        return phase;
+    }
+    var child = el.asNode().firstChild();
+    while (child) |node| : (child = node.nextSibling()) {
+        const child_el = node.is(Element) orelse continue;
+        if (self.flowRole(child_el) == .block) {
+            return .block;
+        }
+    }
+    return phase;
+}
+
 /// What a box passes on to its subtree of where it paints (CSS 2.1 Appendix
 /// E). A positioned box with a z-index makes a stacking context: everything
 /// in its subtree paints inside it, ordered there, and the whole of it sits
@@ -4668,12 +4703,23 @@ pub const Stacking = struct {
     anchor: ?*Element = null,
     // The box makes the innermost context
     root: bool = false,
+    // The innermost box since then that the flow paints as a unit
+    unit: ?*const PaintOrder.Unit = null,
 
     /// `el`'s, from its parent's. Reads the z-index of a positioned box,
     /// and allocates for one with a z-index.
     pub fn of(allocator: Allocator, above: Stacking, el: *Element, facts: HitFacts, style_manager: *StyleManager) !Stacking {
         if (facts.positioned() == false) {
-            return .{ .contexts = above.contexts, .anchor = above.anchor };
+            var unit = above.unit;
+            if (facts.contents == false) {
+                const phase, const is_unit = style_manager.paintPhase(el);
+                if (is_unit) {
+                    const own = try allocator.create(PaintOrder.Unit);
+                    own.* = .{ .box = el, .phase = phase, .up = above.unit };
+                    unit = own;
+                }
+            }
+            return .{ .contexts = above.contexts, .anchor = above.anchor, .unit = unit };
         }
         const z = style_manager.zIndex(el);
         if (z == .auto) {
@@ -4686,13 +4732,22 @@ pub const Stacking = struct {
         return .{ .contexts = contexts, .root = true };
     }
 
-    /// Where the box itself paints
-    pub fn order(self: Stacking) PaintOrder {
+    /// Where `el`, the box this is the stacking of, itself paints
+    pub fn order(self: Stacking, el: *Element, style_manager: *StyleManager) PaintOrder {
         // A context's own box paints at its bottom, under all it holds
         if (self.root) {
-            return .{ .contexts = self.contexts, .level = std.math.minInt(i64) };
+            return .{ .contexts = self.contexts, .level = std.math.minInt(i64), .box = el };
         }
-        return .{ .contexts = self.contexts, .level = if (self.anchor == null) -1 else 0, .anchor = self.anchor };
+        // So do a positioned box's and a unit's
+        const at_bottom = if (self.unit) |unit| unit.box == el else self.anchor == el;
+        return .{
+            .contexts = self.contexts,
+            .level = if (self.anchor == null) -1 else 0,
+            .anchor = self.anchor,
+            .unit = self.unit,
+            .phase = if (at_bottom) .bottom else style_manager.ownPaintPhase(el),
+            .box = el,
+        };
     }
 };
 
@@ -4704,10 +4759,35 @@ pub const PaintOrder = struct {
     level: i64,
     // On level 0: the positioned box whose place in tree order it paints at
     anchor: ?*Element = null,
+    // In the flow of the context or the anchor, see flowCovers
+    unit: ?*const Unit = null,
+    phase: Phase = .bottom,
+    box: *Element,
 
     pub const Context = struct {
         box: ?*Element, // null: the box's own level
         level: i64,
+    };
+
+    /// What a flow paints, bottom first (Appendix E, steps 4, 5 and 7)
+    pub const Phase = enum { bottom, block, float, @"inline" };
+
+    /// A float, an inline-block, or a flex or grid item: its whole subtree
+    /// paints in its own phase, ordered there. Only a positioned box in it
+    /// escapes.
+    pub const Unit = struct {
+        box: *Element,
+        phase: Phase,
+        up: ?*const Unit, // the one it's in
+
+        fn depth(self: Unit) usize {
+            var n: usize = 0;
+            var up = self.up;
+            while (up) |unit| : (up = unit.up) {
+                n += 1;
+            }
+            return n;
+        }
     };
 
     /// Paints over `other`, the earlier of the two in tree order
@@ -4722,6 +4802,9 @@ pub const PaintOrder = struct {
             if (mine.box != null and mine.box == theirs.box) {
                 // Inside the same context, the order in it decides
                 continue;
+            }
+            if (mine.box == null and theirs.box == null and self.anchor == other.anchor) {
+                return self.flowCovers(other, frame);
             }
             // On one level, the later in tree order paints on top. A box
             // above the flow paints at its anchor's place, which is earlier
@@ -4739,6 +4822,61 @@ pub const PaintOrder = struct {
             }
             return true;
         }
+    }
+
+    // covers, for two boxes of one flow: the phases of what holds them in the
+    // innermost unit they share decide
+    fn flowCovers(self: PaintOrder, other: PaintOrder, frame: *const Frame) bool {
+        var mine: Unit = .{ .box = self.box, .phase = self.phase, .up = self.unit };
+        var theirs: Unit = .{ .box = other.box, .phase = other.phase, .up = other.unit };
+        var my_depth = mine.depth();
+        var their_depth = theirs.depth();
+        while (my_depth > their_depth) : (my_depth -= 1) {
+            mine = mine.up.?.*;
+        }
+        while (their_depth > my_depth) : (their_depth -= 1) {
+            theirs = theirs.up.?.*;
+        }
+        while (mine.up) |my_up| {
+            const their_up = theirs.up.?;
+            if (my_up.box == their_up.box) {
+                break;
+            }
+            mine = my_up.*;
+            theirs = their_up.*;
+        }
+
+        if (@backingInt(mine.phase) >= @backingInt(theirs.phase)) {
+            return true;
+        }
+        if (mine.phase != .block) {
+            // A float under earlier inline content. Lines make room for
+            // floats, but layout doesn't shorten them: the float is the one
+            // that shows there.
+            return true;
+        }
+        // A block in an inline box, which layout gives a box around it
+        var up = mine.box.asNode().flatTreeParentElement(frame);
+        while (up) |el| : (up = el.asNode().flatTreeParentElement(frame)) {
+            if (el == theirs.box) {
+                return true;
+            }
+        }
+        // The block's own text is inline content too. Where in the block it
+        // is isn't known here: all of the block counts. It makes room for a
+        // float.
+        return theirs.phase == .@"inline" and (mine.box.getTag().isReplacedOrControl() or hasOwnText(mine.box));
+    }
+
+    fn hasOwnText(el: *Element) bool {
+        var child = el.asNode().firstChild();
+        while (child) |node| : (child = node.nextSibling()) {
+            const text = node.is(Node.CData.Text) orelse continue;
+            if (isAllWhitespace(text.ownData()) == false) {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn at(self: PaintOrder, i: usize) Context {
@@ -4931,9 +5069,18 @@ pub fn takesNaturalSize(self: *StyleManager, el: *Element, comptime axis: Elemen
 /// A root container's declared height. html's percentage is of the viewport,
 /// body's of html's declared height (none if html has none).
 pub fn rootHeight(self: *StyleManager, el: *Element) ?f64 {
+    return self.rootLength(el, "height");
+}
+
+/// Like rootHeight, its min-height: 0 when it has none.
+pub fn rootMinHeight(self: *StyleManager, el: *Element) f64 {
+    return self.rootLength(el, "min_height") orelse 0;
+}
+
+fn rootLength(self: *StyleManager, el: *Element, comptime prop: []const u8) ?f64 {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return null;
-    const length = self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame);
+    const length = self.geometry.ownProp(self.arena.allocator(), el, prop, self.frame);
     if (length.percentage()) |percent| {
         const base: f64 = switch (el.getTag()) {
             .html => @floatFromInt(self.frame.page.getViewport().height),
@@ -5196,21 +5343,89 @@ pub fn blockMargins(self: *StyleManager, el: *Element) [2]Percent {
     return result;
 }
 
-const SelfAlignment = enum(u2) {
+const SelfAlignment = enum(u3) {
     auto,
     stretch,
-    other,
+    start, // and what isn't modelled: baseline
+    center,
+    end,
+    // Like start when the item is larger than its container
+    safe_center,
+    safe_end,
+
+    const keywords: std.StaticStringMapWithEql(SelfAlignment, std.static_string_map.eqlAsciiIgnoreCase) = .initComptime(.{
+        .{ "auto", .auto },
+        .{ "normal", .stretch },
+        .{ "stretch", .stretch },
+        .{ "legacy", .stretch },
+        .{ "center", .center },
+        .{ "end", .end },
+        .{ "flex-end", .end },
+        .{ "self-end", .end },
+    });
 
     fn parse(value: []const u8) SelfAlignment {
-        if (std.ascii.eqlIgnoreCase(value, "auto")) {
-            return .auto;
+        var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+        var keyword = it.next() orelse return .start;
+        const safe = std.ascii.eqlIgnoreCase(keyword, "safe");
+        if (safe or std.ascii.eqlIgnoreCase(keyword, "unsafe")) {
+            keyword = it.next() orelse return .start;
         }
-        if (std.ascii.eqlIgnoreCase(value, "normal") or std.ascii.eqlIgnoreCase(value, "stretch") or std.ascii.eqlIgnoreCase(value, "legacy")) {
-            return .stretch;
+        const alignment = keywords.get(keyword) orelse return .start;
+        if (safe) {
+            return switch (alignment) {
+                .center => .safe_center,
+                .end => .safe_end,
+                else => alignment,
+            };
         }
-        return .other;
+        return alignment;
     }
 };
+
+/// Where a flex row puts one of its items on the cross axis, when it isn't at
+/// the top (see layout.crossShift).
+pub const CrossPlace = struct {
+    row: *Element, // its box parent
+    wraps: bool,
+    // The fraction of the free space above the item
+    above: f64,
+    // Not when there's none: the item overflows at the bottom only
+    safe: bool,
+};
+
+/// Null for one at the top, or that isn't a flex row's child.
+pub fn crossPlace(self: *StyleManager, el: *Element) ?CrossPlace {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const own = self.visibilityProps(el);
+    if (own.item_of != .row or own.box == .contents or own.display == .none) {
+        return null;
+    }
+    const row = self.boxParent(el) orelse return null;
+    const row_props = self.visibilityProps(row);
+    if (own.position.outOfFlow() == false) {
+        // An auto margin takes the free space before the alignment does
+        const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
+        if (top.unit == .auto or bottom.unit == .auto) {
+            if (top.unit != .auto) {
+                return null;
+            }
+            return .{ .row = row, .wraps = row_props.flex_wrap, .above = if (bottom.unit == .auto) 0.5 else 1, .safe = true };
+        }
+    }
+    const alignment = if (own.align_self == .auto) row_props.align_items else own.align_self;
+    return .{
+        .row = row,
+        .wraps = row_props.flex_wrap,
+        .above = switch (alignment) {
+            .auto, .stretch, .start => return null,
+            .center, .safe_center => 0.5,
+            .end, .safe_end => 1,
+        },
+        .safe = alignment == .safe_center or alignment == .safe_end,
+    };
+}
 
 /// What el's box parent makes of its height when el is one of its flex
 /// items: a column sizes its items together (layout.sizeColumn), a row
@@ -5249,9 +5464,9 @@ pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
         return .column;
     }
     const stretches = switch (own.align_self) {
-        .auto => row_props.stretch_items,
+        .auto => row_props.align_items == .stretch,
         .stretch => true,
-        .other => false,
+        else => false,
     };
     if (stretches == false) {
         return .none;
@@ -5497,7 +5712,7 @@ pub fn gridItemFits(self: *StyleManager, el: *Element) bool {
 
 fn justifiedIn(self: *StyleManager, item: Grid.Computed, grid: *Element) bool {
     const alignment = if (item.justify_self == .auto) self.gridProps(grid).justify_items else item.justify_self;
-    return alignment == .other;
+    return alignment != .stretch and alignment != .auto;
 }
 
 pub const Alongside = enum {
@@ -9165,7 +9380,7 @@ const Visibility = struct {
         flex_column: ?bool = null,
         flex_wrap: ?bool = null,
         justify: ?Justify = null,
-        stretch_items: ?bool = null,
+        align_items: ?SelfAlignment = null,
         align_self: ?SelfAlignment = null,
         // Inner null: an explicit inherit, which still wins the cascade
         visibility_hidden: ??bool = null,
@@ -9191,7 +9406,7 @@ const Visibility = struct {
                 .@"flex-wrap" => {
                     self.flex_wrap = isWrap(value);
                 },
-                .@"align-items" => self.stretch_items = SelfAlignment.parse(value) == .stretch,
+                .@"align-items" => self.align_items = SelfAlignment.parse(value),
                 .@"align-self" => self.align_self = SelfAlignment.parse(value),
                 .@"justify-content" => {
                     self.justify = Justify.parse(value);
@@ -9263,7 +9478,7 @@ const Visibility = struct {
         flex_column: bool = false,
         flex_wrap: bool = false,
         justify: Justify = .start,
-        stretch_items: bool = true,
+        align_items: SelfAlignment = .stretch,
         align_self: SelfAlignment = .auto,
         author_display: bool = false,
         // Null takes the parent's value
@@ -9303,7 +9518,7 @@ const Visibility = struct {
         flex_column: bool = false,
         flex_wrap: bool = false,
         justify: Justify = .start,
-        stretch_items: bool = true,
+        align_items: SelfAlignment = .stretch,
         align_self: SelfAlignment = .auto,
         visibility_hidden: bool = false, // inherited
         pointer_events_none: bool = false, // inherited
@@ -9328,7 +9543,7 @@ const Visibility = struct {
         // A <br> that breaks its line (see FlowRole.line_break): not in a
         // flex or grid container, whose items are blockified
         line_break: bool = false,
-        _: u28 = 0,
+        _: u25 = 0,
 
         fn resolve(own: Cascaded, parent: Computed) Computed {
             const inherits = own.keyword == .inherit;
@@ -9344,7 +9559,7 @@ const Visibility = struct {
                 .flex_column = own.flex_column,
                 .flex_wrap = own.flex_wrap,
                 .justify = own.justify,
-                .stretch_items = own.stretch_items,
+                .align_items = own.align_items,
                 .align_self = own.align_self,
                 .visibility_hidden = own.visibility_hidden orelse parent.visibility_hidden,
                 .pointer_events_none = own.pointer_events_none orelse parent.pointer_events_none,
@@ -10604,7 +10819,7 @@ const Grid = struct {
         }
     };
 
-    const Computed = packed struct(u125) {
+    const Computed = packed struct(u127) {
         tracks: u8 = 0,
         fill_px: u16 = 0,
         flow_column: bool = false,
@@ -14827,7 +15042,7 @@ test "StyleManager: memo: a kept origin moves with the scroll under a fixed box"
     // From the fixed box's kept origin
     try testing.expectEqual(layout.Origin{ .x = 5, .y = 30 }, layout.boxOrigin(b, frame, frame));
 
-    frame.window.scrollTo(.{ .x = 0 }, 100, frame) catch {};
+    frame.window.scrollTo(.{ .x = 0 }, 100) catch {};
     try testing.expectEqual(layout.Origin{ .x = 5, .y = 130 }, layout.boxOrigin(b, frame, frame));
     try testing.expectEqual(layout.boxTop(b, frame), layout.boxOrigin(b, frame, frame).y);
 }
@@ -15159,6 +15374,13 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
         \\.row { display: flex; visibility: hidden } .hid { display: none; top: 1px }
         \\.abs.on { left: 0; right: 0 } .blk + .same { height: 11px }
         ,
+        // Rows that align their items, whose heights move the ones before them
+        \\.blk { height: 10px } .tall { height: 30px } .box { min-height: 60px }
+        \\.row { display: flex; align-items: center } .on.row { flex-wrap: wrap }
+        \\.wide { width: 200px; align-self: flex-end } .ib { margin: auto }
+        \\.same { align-items: flex-end; margin-top: 3px } .on.same { align-self: safe center }
+        \\.abs { position: absolute } .hid { display: none } .tall + .blk { height: 18px }
+        ,
     };
     const classes = [_][]const u8{ "blk", "tall", "box", "hid", "ib", "abs", "wide", "on", "row", "same" };
 
@@ -15329,7 +15551,7 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
                 const left = el.horizontalPosition(frame);
                 try placed.append(arena, .{
                     .el = el,
-                    .order = stacking.order(),
+                    .order = stacking.order(el, sm),
                     .top = top,
                     .left = left,
                     .bottom = top + layout.boxHeight(el, frame),

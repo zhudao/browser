@@ -155,7 +155,7 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
             const frame_id = &id.toFrameId(frame._frame_id);
             const loader_id = &id.toLoaderId(frame._loader_id);
 
-            const now = lp.datetime.timestamp(.boot);
+            const now = lp.datetime.floatTimestamp(.boot);
             try sendPageLifecycle(target, "DOMContentLoaded", now, frame_id, loader_id);
             try sendPageLifecycle(target, "load", now, frame_id, loader_id);
 
@@ -755,7 +755,7 @@ pub fn frameChildFrameCreated(target: *CDP.Target, event: *const Notification.Fr
             .name = "init",
             .frameId = frame_id,
             .loaderId = &id.toLoaderId(event.loader_id),
-            .timestamp = event.timestamp,
+            .timestamp = lp.datetime.fractionalSeconds(event.timestamp_us),
         }, .{ .session_id = session_id });
     }
 }
@@ -771,12 +771,17 @@ pub fn frameChildFrameDetached(target: *CDP.Target, event: *const Notification.F
 }
 
 pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notification.FrameNavigated) !void {
-    // detachTarget could be called, in which case, we still have a frame doing
-    // things, but no session.
-    const session_id = target.session_id orelse return;
-
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
+
+    const session_id = target.session_id orelse {
+        // No session, e.g. a target not attched yet. Discovery sitll follows the
+        // URL so that a session can attach later to find thew new document's context
+        const frame = target.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
+        const root_frame = target.mainFrame() orelse return error.FrameNotLoaded;
+        try target_domain.sendTargetInfoChanged(target, event.frame_id);
+        return registerDefaultContext(arena, target, frame, frame_id, loader_id, event.frame_id == root_frame._frame_id);
+    };
 
     var cdp = target.cdp;
 
@@ -801,7 +806,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
             .name = "init",
             .frameId = frame_id,
             .loaderId = loader_id,
-            .timestamp = event.timestamp,
+            .timestamp = lp.datetime.fractionalSeconds(event.timestamp_us),
         }, .{ .session_id = session_id });
     }
 
@@ -852,23 +857,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
         .frame = FrameWriter{ .target = target, .frame = frame },
     });
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
-
-    {
-        const aux_data = try arena.print("{{\"isDefault\":true,\"type\":\"default\",\"frameId\":\"{s}\",\"loaderId\":\"{s}\"}}", .{ frame_id, loader_id });
-
-        var ls: js.Local.Scope = undefined;
-        frame.js.localScope(&ls);
-        defer ls.deinit();
-
-        try target.bc.inspector().contextCreated(
-            target.group_id,
-            &ls.local,
-            "",
-            frame.origin orelse "",
-            aux_data,
-            is_root_frame,
-        );
-    }
+    try registerDefaultContext(arena, target, frame, frame_id, loader_id, is_root_frame);
     // A worldName preload script seeds its world into every frame. This is the
     // only way for a world to reach a frame besides the explicit Page.createIsolatedWorld.
     for (target.scripts_on_new_document.items) |script| {
@@ -938,9 +927,28 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     try cdp.sendEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
 }
 
+// The inspector assigns the context its id and announces it to the sessions
+// with Runtime enabled, now or when one enables it later.
+fn registerDefaultContext(arena: Allocator, target: *CDP.Target, frame: *Frame, frame_id: []const u8, loader_id: []const u8, is_root_frame: bool) !void {
+    const aux_data = try arena.print("{{\"isDefault\":true,\"type\":\"default\",\"frameId\":\"{s}\",\"loaderId\":\"{s}\"}}", .{ frame_id, loader_id });
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    try target.bc.inspector().contextCreated(
+        target.group_id,
+        &ls.local,
+        "",
+        frame.origin orelse "",
+        aux_data,
+        is_root_frame,
+    );
+}
+
 pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notification.FrameNavigatedWithinDocument) !void {
     if (target.session_id == null) {
-        return;
+        return target_domain.sendTargetInfoChanged(target, event.frame_id);
     }
     const frame_id = &id.toFrameId(event.frame_id);
 
@@ -959,7 +967,7 @@ pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notificat
 
 pub fn frameDOMContentLoaded(target: *CDP.Target, event: *const Notification.FrameDOMContentLoaded) !void {
     const session_id = target.session_id orelse return;
-    const timestamp = event.timestamp;
+    const timestamp = lp.datetime.fractionalSeconds(event.timestamp_us);
     var cdp = target.cdp;
 
     try sendPageEvent(target, "Page.domContentEventFired", .{ .timestamp = timestamp });
@@ -978,7 +986,7 @@ pub fn frameDOMContentLoaded(target: *CDP.Target, event: *const Notification.Fra
 
 pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) !void {
     const session_id = target.session_id orelse return;
-    const timestamp = event.timestamp;
+    const timestamp = lp.datetime.fractionalSeconds(event.timestamp_us);
     var cdp = target.cdp;
 
     const frame_id = &id.toFrameId(event.frame_id);
@@ -1003,20 +1011,20 @@ pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) 
 }
 
 pub fn frameNetworkIdle(target: *CDP.Target, event: *const Notification.FrameNetworkIdle) !void {
-    return sendPageLifecycle(target, "networkIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    return sendPageLifecycle(target, "networkIdle", lp.datetime.fractionalSeconds(event.timestamp_us), &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
 pub fn frameNetworkAlmostIdle(target: *CDP.Target, event: *const Notification.FrameNetworkAlmostIdle) !void {
-    return sendPageLifecycle(target, "networkAlmostIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    return sendPageLifecycle(target, "networkAlmostIdle", lp.datetime.fractionalSeconds(event.timestamp_us), &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
 // Puppeteer and Playwright ignore names they don't know, so it is harmless to
 // them and useful through a raw CDP session.
 pub fn frameSettled(target: *CDP.Target, event: *const Notification.FrameSettled) !void {
-    return sendPageLifecycle(target, "settled", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    return sendPageLifecycle(target, "settled", lp.datetime.fractionalSeconds(event.timestamp_us), &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
-fn sendPageLifecycle(target: *CDP.Target, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
+fn sendPageLifecycle(target: *CDP.Target, name: []const u8, timestamp: f64, frame_id: []const u8, loader_id: []const u8) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
     const session_id = target.session_id orelse return;
@@ -1225,7 +1233,7 @@ const LifecycleEvent = struct {
     frameId: []const u8,
     loaderId: ?[]const u8,
     name: []const u8,
-    timestamp: u64,
+    timestamp: f64,
 };
 
 const Viewport = struct {
@@ -1850,6 +1858,58 @@ test "cdp.frame: navigator.locks read from an isolated world belongs to the main
     try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "true" } }, .{ .id = 3 });
 }
 
+// The worlds of a frame share its Window, but each has its own realm.
+test "cdp.frame: fetch from an isolated world resolves with a Response of that world" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const root_id = id.toFrameId(root._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.createIsolatedWorld", .params = .{
+        .frameId = &root_id,
+        .worldName = "utility",
+        .grantUniveralAccess = true,
+    } });
+    const world_ctx = try isolatedWorldContextId(bc, root);
+
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .params = .{
+        .expression = "fetch('/echo_method').then((r) => String(r instanceof Response))",
+        .contextId = world_ctx,
+        .awaitPromise = true,
+    } });
+    const client = &bc.cdp.browser.http_client;
+    for (0..100) |_| {
+        if (client.activity().http == 0) break;
+        _ = try client.tick(20);
+    }
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "true" } }, .{ .id = 2 });
+}
+
+test "cdp.frame: string timer of an isolated world runs in that world" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const root_id = id.toFrameId(root._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.createIsolatedWorld", .params = .{
+        .frameId = &root_id,
+        .worldName = "utility",
+        .grantUniveralAccess = true,
+    } });
+    const world_ctx = try isolatedWorldContextId(bc, root);
+
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .params = .{
+        .expression = "globalThis.marker = 'world'; new Promise((r) => { globalThis.done = r; setTimeout('globalThis.done?.(marker)', 0); setTimeout(() => r('main'), 100); })",
+        .contextId = world_ctx,
+        .awaitPromise = true,
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "world" } }, .{ .id = 2 });
+}
+
 // A script inserted from an isolated world runs in the main world, as
 // Playwright's setContent (document.write from its utility world) expects.
 test "cdp.frame: script inserted from an isolated world runs in the main world" {
@@ -2298,7 +2358,7 @@ test "cdp.frame: frameAttached" {
         .frame_id = parent_id + 1000,
         .parent_id = parent_id,
         .loader_id = 7,
-        .timestamp = 0,
+        .timestamp_us = 0,
     });
 
     try ctx.expectSentEvent("Page.frameAttached", .{
@@ -2343,7 +2403,7 @@ test "cdp.frame: child navigation preserves node registry" {
         .req_id = 1,
         .frame_id = root_frame._frame_id + 1,
         .loader_id = 2,
-        .timestamp = 0,
+        .timestamp_us = 0,
         .url = "about:blank",
         .opts = .{},
     });
@@ -2353,7 +2413,7 @@ test "cdp.frame: child navigation preserves node registry" {
         .req_id = 2,
         .frame_id = root_frame._frame_id,
         .loader_id = 3,
-        .timestamp = 0,
+        .timestamp_us = 0,
         .url = "about:blank",
         .opts = .{},
     });
@@ -2837,7 +2897,7 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
-    try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable" });
+    try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-FR" });
     try ctx.expectSentResult(null, .{ .id = 2 });
 
     {
@@ -2849,7 +2909,7 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
         _ = try ls.local.exec("location.href = 'hi.html?aborted'", null);
     }
     try ctx.expectSentEvent("Fetch.requestPaused", .{ .requestId = "INT-0000000001" }, .{});
-    try ctx.processMessage(.{ .id = 3, .method = "Fetch.failRequest", .params = .{ .requestId = "INT-0000000001", .errorReason = "Aborted" } });
+    try ctx.processMessage(.{ .id = 3, .method = "Fetch.failRequest", .sessionId = "SID-FR", .params = .{ .requestId = "INT-0000000001", .errorReason = "Aborted" } });
     try ctx.expectSentResult(null, .{ .id = 3 });
     try ctx.expectSentEvent("Network.loadingFailed", .{ .errorText = "net::ERR_ABORTED", .canceled = true }, .{});
     try testing.waitForPage(bc);
@@ -2864,7 +2924,7 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
         _ = try ls.local.exec("location.href = 'hi.html?failed'", null);
     }
     try ctx.expectSentEvent("Fetch.requestPaused", .{ .requestId = "INT-0000000002" }, .{});
-    try ctx.processMessage(.{ .id = 4, .method = "Fetch.failRequest", .params = .{ .requestId = "INT-0000000002", .errorReason = "Failed" } });
+    try ctx.processMessage(.{ .id = 4, .method = "Fetch.failRequest", .sessionId = "SID-FR", .params = .{ .requestId = "INT-0000000002", .errorReason = "Failed" } });
     try ctx.expectSentResult(null, .{ .id = 4 });
 
     // Any other reason is a network error: like Chrome, an error document
@@ -3834,6 +3894,7 @@ test "cdp.page: Page events reach the other sessions that enabled Page" {
     try ctx.processMessage(.{ .id = 3, .method = "Page.disable", .sessionId = "SID-OFF" });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-OFF" });
 
+    const before = lp.datetime.floatTimestamp(.boot);
     {
         const frame = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
@@ -3848,6 +3909,14 @@ test "cdp.page: Page events reach the other sessions that enabled Page" {
     try ctx.expectSentEvent("Page.frameNavigated", navigated, .{ .session_id = "SID-PE" });
     try ctx.expectSentEvent("Page.frameNavigated", navigated, .{ .session_id = "SID-ON" });
     try ctx.expectSentEvent("Page.loadEventFired", null, .{ .session_id = "SID-ON" });
+    const after = lp.datetime.floatTimestamp(.boot);
+
+    // Like Chrome, the timestamp is MonotonicTime: seconds with a fraction.
+    // Whole seconds could put it before the navigation started. The last
+    // load is this navigation's; earlier ones are hi.html's.
+    const load = try testing.lastSentEvent(&ctx, "Page.loadEventFired");
+    const last_load = try testing.jsonFloat(load.get("timestamp").?);
+    try testing.expect(last_load >= before and last_load <= after);
 
     // the primary gets them without enabling Page, a disabled session doesn't
     for (ctx.received.items) |msg| {
