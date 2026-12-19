@@ -298,7 +298,6 @@ call_arena: Allocator,
 
 // An arena with a lifetime guaranteed to be for exactly 1 invoking of a Zig
 // function from JS. Best arena to use, when possible.
-_local_arena: *lp.Arena,
 local_arena: Allocator,
 
 parent: ?*Frame,
@@ -366,9 +365,6 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     const call_arena = try session.getArena(.medium, "call_arena");
     errdefer call_arena.release();
 
-    const local_arena = try session.getArena(.medium, "local_arena");
-    errdefer local_arena.release();
-
     const factory = page.factory;
     const document = (try factory.document(Node.Document.HTMLDocument{
         ._proto = undefined,
@@ -387,9 +383,8 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         .document = document,
         .window = undefined,
         ._call_arena = call_arena,
-        ._local_arena = local_arena,
         .call_arena = call_arena.allocator(),
-        .local_arena = local_arena.allocator(),
+        .local_arena = session.browser.env.local_arena,
         ._frame_id = frame_id,
         ._session = session,
         .documents = &session.browser.documents,
@@ -456,7 +451,6 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         .identity = &page.group.identity,
         .identity_arena = page_arena,
         .call_arena = self.call_arena,
-        .local_arena = self.local_arena,
     });
     errdefer browser.env.destroyContext(self.js);
     self.main_js = self.js;
@@ -583,7 +577,6 @@ pub fn deinit(self: *Frame) void {
     self._style_manager.deinit();
 
     self._call_arena.release();
-    self._local_arena.release();
 }
 
 pub fn handle(self: *const Frame) JS.FrameHandle {
@@ -599,7 +592,7 @@ fn openerFrame(window: *const Window) ?*Frame {
 // Frees what local_arena holds. For Zig code that runs outside a JS call
 // (CDP, fetch), where no Caller resets it.
 pub fn resetLocalArena(self: *Frame) void {
-    self._local_arena.reset(if (comptime lp.IS_DEBUG) 0 else JS.Caller.LOCAL_ARENA_RETAIN);
+    self.main_js.env.resetLocalArena();
 }
 
 pub fn viewportChanged(self: *Frame) void {
@@ -4233,6 +4226,20 @@ pub fn resolveTargetFrame(self: *Frame, target_name: []const u8) TargetFrame {
     return .{ .frame = self };
 }
 
+/// The target of a link or form in this frame's document: its own, else the
+/// first <base target>'s.
+/// https://html.spec.whatwg.org/#get-an-element's-target
+pub fn elementTarget(self: *Frame, element: *Element) ?[]const u8 {
+    if (element.getAttributeInterned("target")) |target| {
+        if (target.len != 0) {
+            // Chrome treats an empty target as absent (not per spec as far as I can tell)
+            return target;
+        }
+    }
+    const base_element = (self.document.querySelector(comptime .wrap("base[target]"), self) catch return null) orelse return null;
+    return base_element.getAttributeInterned("target");
+}
+
 /// Per spec the opener is withheld unless the element has rel=opener.
 pub fn openBlankTarget(self: *Frame, element: *Element, url: []const u8) !*Frame {
     return self.openPopup(.{
@@ -4303,7 +4310,8 @@ pub fn submitForm(self: *Frame, submitter_: ?*Element, form_: ?*Element.Html.For
                 break :blk ft;
             }
         }
-        break :blk form_element.getAttributeInterned("target");
+        const owner = form_element.ownerFrame(self) orelse return;
+        break :blk owner.elementTarget(form_element);
     };
 
     const target: TargetFrame = blk: {
@@ -4483,6 +4491,7 @@ test "WebApi: Frame" {
 }
 
 test "WebApi: Frames" {
+    testing.expectLog(&.{ .page_error, .page_error, .page_error, .page_error });
     try testing.htmlRunner("frames", .{});
 }
 
