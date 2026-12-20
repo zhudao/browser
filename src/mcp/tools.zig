@@ -54,6 +54,8 @@ fn annotations(tool: BrowserTool) protocol.ToolAnnotations {
         .acceptCookies, .login => .{},
         .fill, .selectOption, .setChecked, .hover => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
         .scroll => .{ .destructiveHint = false, .openWorldHint = false },
+        // A cookie it replaces, a login among them, is gone.
+        .setCookies => .{ .idempotentHint = true, .openWorldHint = false },
         .pageTools => read_only,
         // Runs the site's own code, which can do anything.
         .callPageTool => .{},
@@ -79,9 +81,9 @@ const save_schema = browser_tools.minify(
     \\  "type": "object",
     \\  "properties": {
     \\    "path": { "type": "string", "description": "Relative path (no '..' segments) to write the script to. Created or overwritten. The response reports the absolute location." },
-    \\    "script": { "type": "string", "description": "The JavaScript agent script to write. Synthesize it per this tool's description." }
+    \\    "script": { "type": "string", "description": "The agent script to write. Omit it to get how to distill the session into one." }
     \\  },
-    \\  "required": ["path", "script"]
+    \\  "required": ["path"]
     \\}
 );
 
@@ -121,7 +123,7 @@ pub const extra_tools = [_]McpTool{
         .name = "save",
         .title = "Save the session as an agent script",
         .annotations = .{ .idempotentHint = true, .openWorldHint = false },
-        .description = "Save the session as a reusable Lightpanda agent script. You hold the conversation, so synthesize the `script` yourself — `const page = new Page(); await page.goto(url);` then call the builtins you used as tools (extract, click, fill, …) as methods on `page` with the same object arguments. Keep `$LP_*` placeholders; never inline a resolved secret.\n\n" ++ browser_tools.save_synthesis_prompt ++ "\n\n" ++ browser_tools.save_script_rules,
+        .description = "Save the session as a reusable Lightpanda agent script. You hold the conversation, so you write the `script`: `const page = new Page(); await page.goto(url);` then the builtins you used as tools (extract, click, fill, …) as methods on `page` with the same object arguments. Keep `$LP_*` placeholders; never inline a resolved secret. Call it first with `path` alone: it answers with how to distill the session into the script and writes nothing. Then call it again with the same `path` and the `script`.\n\n" ++ browser_tools.save_script_rules,
         .inputSchema = save_schema,
     },
     .{
@@ -320,18 +322,25 @@ const ExtraResult = union(enum) {
     invalid_params: []const u8,
 };
 
+/// Answers a `save` without a script. Kept out of the tool's description,
+/// which every client loads whether it saves or not; the script rules stay
+/// there, since a script written without them fails when it is run.
+const save_guidance = browser_tools.save_synthesis_prompt ++
+    "\n\nNow call save again with the same `path` and the `script`.";
+
 fn handleSave(arena: std.mem.Allocator, arguments: ?std.json.Value) ExtraResult {
-    const Args = struct { path: []const u8, script: []const u8 };
+    const Args = struct { path: []const u8, script: ?[]const u8 = null };
     const args = browser_tools.parseArgs(Args, arena, arguments) catch
-        return .{ .invalid_params = "expected { path: string, script: string }" };
+        return .{ .invalid_params = "expected { path: string, script?: string }" };
 
     if (!browser_tools.isPathSafe(args.path)) {
         return .{ .fail = browser_tools.unsafe_path_message };
     }
+    const source = args.script orelse return .{ .ok = save_guidance };
 
     // The client never sees resolved secrets, but scrub any literal LP_* value
     // back to its `$LP_*` placeholder as a safety net before persisting.
-    const script = browser_tools.reverseSubstituteEnvVars(arena, args.script) catch
+    const script = browser_tools.reverseSubstituteEnvVars(arena, source) catch
         return .{ .fail = "out of memory" };
 
     lp.script_file.write(args.path, script, false) catch |err| {
@@ -1725,6 +1734,24 @@ test "MCP - save rejects unsafe path" {
     try testing.expect(std.mem.find(u8, out.written(), "must be relative") != null);
 }
 
+test "MCP - save without a script answers the guidance and writes nothing" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "script.js");
+
+    const msg = try testing.arena_allocator.print(
+        \\{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"save","arguments":{{"path":"{s}"}}}}}}
+    , .{path});
+    try router.handleMessage(server, testing.arena_allocator, msg);
+    try testing.expect(std.mem.find(u8, out.written(), "Distill this session") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":true") == null);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(lp.io, path, .{}));
+}
+
 test "MCP - save writes the script to disk" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try testLoadPage("about:blank", &out.writer);
@@ -2913,31 +2940,77 @@ test "MCP - getCookies: defaults to current page, url filter, all flag" {
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"getCookies"}}
     ;
     try router.handleMessage(server, testing.arena_allocator, default_msg);
-    try testing.expect(std.mem.find(u8, out.written(), "session=abc") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "tracking=xyz") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "abc") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "xyz") == null);
 
     out.clearRetainingCapacity();
     const url_msg =
         \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"getCookies","arguments":{"url":"http://other.test/"}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, url_msg);
-    try testing.expect(std.mem.find(u8, out.written(), "tracking=xyz") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "session=abc") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "xyz") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "abc") == null);
 
     out.clearRetainingCapacity();
     const all_msg =
         \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getCookies","arguments":{"all":true}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, all_msg);
-    try testing.expect(std.mem.find(u8, out.written(), "session=abc") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "tracking=xyz") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "abc") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "xyz") != null);
 
     out.clearRetainingCapacity();
     const empty_msg =
         \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"getCookies","arguments":{"url":"http://nope.test/"}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, empty_msg);
-    try testing.expect(std.mem.find(u8, out.written(), "No cookies for http://nope.test/") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\"text\":\"[]\"") != null);
+}
+
+test "MCP - setCookies takes what getCookies returns, with no page loaded" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    const var_name = "LP_SET_COOKIES_TEST";
+    _ = testing.setenv(@constCast(var_name), @constCast("s3cret"), 1);
+    defer _ = testing.unsetenv(@constCast(var_name));
+
+    const set_msg =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"setCookies","arguments":{"cookies":[
+        \\{"name":"session","value":"$LP_SET_COOKIES_TEST","domain":"example.com","path":"/","secure":true,"httpOnly":true},
+        \\{"name":"pref","value":"dark","domain":".example.com","sameSite":"Strict","size":9},
+        \\{"name":"nowhere","value":"x","domain":""},
+        \\{"name":"bad;name","value":"nope","domain":"example.com"}]}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, set_msg);
+    try testing.expect(std.mem.find(u8, out.written(), "Set 2 of 4 cookies.") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Refused nowhere for : InvalidDomain") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Refused bad;name for example.com: InvalidCookie") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "s3cret") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "nope") == null);
+
+    const jar = &server.active_session.session.cookie_jar;
+    try testing.expectEqual(2, jar.len);
+    var it = jar.iterator();
+    while (it.next()) |c| {
+        if (std.mem.eql(u8, c.name, "session")) {
+            try testing.expectString("s3cret", c.value);
+            try testing.expectString("example.com", c.domain);
+            try testing.expect(c.http_only and c.secure);
+        } else {
+            try testing.expectString(".example.com", c.domain);
+            try testing.expectEqual(.strict, c.same_site);
+        }
+    }
+
+    out.clearRetainingCapacity();
+    const expire_msg =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"setCookies","arguments":{"cookies":[
+        \\{"name":"pref","value":"","domain":".example.com","expires":1}]}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, expire_msg);
+    try testing.expectEqual(1, jar.len);
 }
 
 test "MCP - getCookies without a loaded page refuses instead of dumping the jar" {
