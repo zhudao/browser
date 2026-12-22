@@ -145,7 +145,7 @@ pub fn init(
 ) !*@TypeOf(leaf_value) {
     const session = frame._session;
 
-    const call_arena = try session.getArena(.small, "WorkerGlobalScope.call_arena");
+    const call_arena = try session.getArena("WorkerGlobalScope.call_arena");
     errdefer call_arena.release();
 
     const factory = frame._factory;
@@ -171,7 +171,7 @@ pub fn init(
             ._frame_id = frame_id,
             ._loader_id = loader_id,
             ._document_frame_id = frame._frame_id,
-            ._event_manager = .init(arena),
+            ._event_manager = .init(session.browser.app.allocator),
             ._script_manager = undefined,
             ._location = .{ ._url = url },
             ._performance = try .init(factory, arena),
@@ -225,6 +225,7 @@ pub fn deinit(self: *WorkerGlobalScope) void {
     }
 
     self._identity.deinit();
+    self._event_manager.deinit();
     self._script_manager.deinit();
 
     page.revokeBlobUrlsFor(self._frame_id);
@@ -365,7 +366,7 @@ fn importScripts(self: *WorkerGlobalScope, urls: JS.Variadic([:0]const u8)) !voi
 
     const session = self._session;
     // HttpClient will take out a larger arena for the body, if necessary
-    const arena = try session.getArena(.small, "importScript");
+    const arena = try session.getArena("importScript");
     defer arena.release();
 
     for (urls.values) |url| {

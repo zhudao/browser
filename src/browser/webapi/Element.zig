@@ -1999,13 +1999,12 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
         return 0.0;
     }
 
+    const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
     // Roots don't sum their children side by side. The root scroller
     // reports what the viewport scrolls over.
     if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .width) orelse self.getElementAxis(frame, .width).value;
+        return self.rootScrollSize(frame, .width) orelse layout.boxWidth(self, owner);
     }
-
-    const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
     return layout.scrollSize(self, .width, owner);
 }
 
@@ -2024,33 +2023,47 @@ fn scrollExtent(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
     return @max(0, content - client);
 }
 
-// Unlike clientHeight, the root's offsetHeight is the document height.
+// The offset* values are whole pixels, rounded . Unlike clientHeight,
+// the root's offsetHeight is the document height.
 pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.boxAxis(frame, .height);
+    return @round(self.boxAxis(frame, .height));
 }
 
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.boxAxis(frame, .width);
+    return @round(self.boxAxis(frame, .width));
 }
 
 pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    return self.documentOrigin(frame).y;
+    return @round(self.offsetOrigin(frame).y);
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
+    return @round(self.offsetOrigin(frame).x);
+}
+
+// From the offsetParent's padding edge, or the document's origin when that's
+// body or there's none.
+fn offsetOrigin(self: *Element, frame: *Frame) layout.Origin {
+    if (!self.isVisible(frame) or isRootBody(self)) {
+        return .{};
     }
-    return self.documentOrigin(frame).x;
+    const origin = self.documentOrigin(frame);
+    const parent = self.getOffsetParent(frame) orelse return origin;
+    if (isRootBody(parent)) {
+        return origin;
+    }
+    // Without borders, the padding edge is the border box's
+    return origin.minus(parent.documentOrigin(frame));
+}
+
+fn isRootBody(self: *const Element) bool {
+    return self.getTag() == .body and self.isRootContainer();
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -2119,6 +2132,11 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
     var x: f64 = 0.0;
     var current = self.asNode();
     const owner = self.ownerFrame(frame) orelse return 0;
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("horizontalPosition", self, horizontalPositionIn, .{ self, ancestor, frame });
+        }
+    }
     const stop: ?*Node = if (ancestor) |a| a.asNode() else null;
 
     while (current != stop) {

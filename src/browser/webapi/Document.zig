@@ -119,6 +119,13 @@ _open_popovers: std.ArrayList(*Element) = .empty,
 // Ordered stack of dialogs opened with showModal(), topmost last. Stands in
 // for the top layer and the close watchers those dialogs establish.
 _modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
+// Close watchers for open auto/hint popovers and modal dialogs, oldest first.
+// Escape closes the last one, so a popover shown over a dialog wins and the
+// other way around.
+_close_watchers: std.ArrayList(*Element) = .empty,
+// Popover light dismiss remembers the popover under the pointerdown so the
+// matching pointerup can close what was pressed outside of.
+_popover_pointerdown_target: ?*Element = null,
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
 // Incremented during custom element reactions when parsing. When > 0,
@@ -527,14 +534,21 @@ pub fn extent(self: *Document) Extent {
     if (html_body) |b| {
         const body = b.asElement();
         const html_declared = if (self.getDocumentElement()) |html| @max(style_manager.rootHeight(html) orelse 0, style_manager.rootMinHeight(html)) else 0;
-        // From html's top: a margin above body moves it down
-        size.height = @max(layout.bodyOffset(body, frame) + self.bodyHeight(body), html_declared);
-        size.width = style_manager.inlineSize(body, .width) orelse 0;
-        var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
-        while (children.next()) |node| {
-            const el = node.is(Element) orelse continue;
-            if (!style_manager.hasDisplayNone(el)) {
-                size.width = @max(size.width, el.getElementAxis(frame, .width).value);
+        // A fixed body, like any fixed subtree, cannot extend the window's
+        // scroll range. positionedScrollExtent skips its subtree the same way.
+        const facts = style_manager.hitFacts(body);
+        if (facts.position == .fixed and !facts.contents) {
+            size.height = html_declared;
+        } else {
+            // From html's top: the margins above and below body count
+            size.height = @max(layout.bodyOffset(body, frame) + self.bodyHeight(body) + layout.bodyBottomMargin(body, frame), html_declared);
+            size.width = style_manager.inlineSize(body, .width) orelse 0;
+            var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
+            while (children.next()) |node| {
+                const el = node.is(Element) orelse continue;
+                if (!style_manager.hasDisplayNone(el)) {
+                    size.width = @max(size.width, el.getElementAxis(frame, .width).value);
+                }
             }
         }
     } else if (self.getDocumentElement()) |root| {
@@ -555,7 +569,7 @@ pub fn bodyHeight(self: *Document, body: *Element) f64 {
     const frame = self._frame orelse return 0;
     const style_manager = &frame._style_manager;
     const declared = @max(style_manager.rootHeight(body) orelse 0, style_manager.rootMinHeight(body));
-    return @ceil(@max(layout.contentHeight(body, frame), declared));
+    return @max(layout.contentHeight(body, frame), declared);
 }
 
 /// What the viewport scrolls over: the document, at least viewport-sized.
@@ -1084,6 +1098,11 @@ pub fn hitTestVertical(self: *Document, y: f64, frame: *Frame) !?*Element {
 
 fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
     const owner = self.asNode().ownerFrame(frame) orelse return null;
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("hitTest", null, hitTestImpl, .{ self, viewport_x, viewport_y, ignore_x, frame });
+        }
+    }
     // The elements whose scroll moves their content, compared with each box
     // the walk opens. Null: too many to compare, each box is looked up.
     var scroller_buf: [layout.max_scrollers]layout.Scroller = undefined;
@@ -1815,7 +1834,7 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
     frame._parse_mode = .document_write;
     defer frame._parse_mode = previous_parse_mode;
 
-    const arena = try frame.getArena(.medium, "Document.write");
+    const arena = try frame.getArena("Document.write");
     defer arena.release();
 
     var parser = Parser.init(arena.allocator(), fragment_node, frame, .{ .allow_declarative_shadow = true });
@@ -1906,6 +1925,8 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     self.setActiveElement(null, frame);
     self._open_popovers = .empty;
     self._modal_dialogs = .empty;
+    self._close_watchers = .empty;
+    self._popover_pointerdown_target = null;
     self._style_sheets = null;
     self._implementation = null;
     self._ready_state = .loading;

@@ -217,7 +217,8 @@ globals: js.GlobalTracker,
 
 // Allocated in its own arena, which deinit releases last.
 pub fn init(session: *Session) !*PageGroup {
-    const arena = try session.arena_pool.acquire(.large, "Page.arena");
+    const gpa = session.browser.app.allocator;
+    const arena = try session.arena_factory.acquire("Page.arena");
     errdefer arena.release();
 
     const self = try arena.allocator().create(PageGroup);
@@ -228,9 +229,9 @@ pub fn init(session: *Session) !*PageGroup {
         ._arena = arena,
         .arena = arena.allocator(),
         ._recycling = .init(arena.allocator()),
-        .globals = .init(session.browser.app.allocator),
-        .identity = .{ .allocator = session.browser.app.allocator },
-        .event_listeners = .init(arena.allocator()),
+        .globals = .init(gpa),
+        .identity = .{ .allocator = gpa },
+        .event_listeners = .init(gpa),
     };
     self.recycling = self._recycling.allocator();
     return self;
@@ -350,6 +351,7 @@ fn deinit(self: *PageGroup) void {
     }
 
     self.globals.deinit();
+    self.event_listeners.deinit();
 
     if (comptime lp.IS_DEBUG) {
         std.debug.assert(self.origins.count() == 0);

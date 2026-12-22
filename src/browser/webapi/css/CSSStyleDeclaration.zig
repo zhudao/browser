@@ -132,6 +132,10 @@ pub fn getKnownPropertyValue(self: *const CSSStyleDeclaration, id: properties.Id
         return resolvedTransform(value, frame);
     }
 
+    if (id == .@"-webkit-text-fill-color" and std.ascii.eqlIgnoreCase(value, "currentcolor")) {
+        return self.getKnownPropertyValue(.color, frame);
+    }
+
     if (isColorProperty(id)) {
         return computedColor(value, frame);
     }
@@ -264,7 +268,7 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
     }
     const element = self._owner.computed;
     const owner = element.ownerFrame(frame) orelse {
-        return uaDefaultValue(element, id) orelse initialValue(id);
+        return uaDefaultValue(frame.local_arena, element, id, frame) orelse initialValue(id);
     };
     const style_manager = &owner._style_manager;
 
@@ -299,7 +303,12 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
                     .@"margin-left" => layout.marginOn(element, .left, owner),
                     else => unreachable,
                 };
-                return frame.local_arena.print("{d}px", .{used}) catch "0px";
+                if (id == .width or id == .height) {
+                    return frame.local_arena.print("{d}px", .{used}) catch "0px";
+                }
+                // Margins are stored as f32: printed at that precision,
+                // 21.44 reads as 21.44
+                return frame.local_arena.print("{d}px", .{@as(f32, @floatCast(used))}) catch "0px";
             }
         },
         .top => if (computedInset(.vertical, .start, element, style_manager, owner, frame)) |value| return value,
@@ -516,7 +525,7 @@ fn declaredOrInherited(arena: Allocator, style_manager: *StyleManager, element: 
             .inherit => {},
             .unset => if (inherited == false) return .{ .value = initialValue(id), .from = current },
             .revert => {
-                if (uaDefaultValue(current, id)) |value| {
+                if (uaDefaultValue(arena, current, id, frame)) |value| {
                     return .{ .value = value, .from = current };
                 }
                 if (inherited == false) {
@@ -1125,7 +1134,7 @@ fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
 
 fn isColorProperty(id: properties.Id) bool {
     return switch (id) {
-        .@"background-color", .@"border-block-end-color", .@"border-block-start-color", .@"border-bottom-color", .@"border-inline-end-color", .@"border-inline-start-color", .@"border-left-color", .@"border-right-color", .@"border-top-color", .color, .@"column-rule-color", .@"flood-color", .@"lighting-color", .@"outline-color", .@"stop-color", .@"text-decoration-color", .@"text-emphasis-color" => true,
+        .@"background-color", .@"border-block-end-color", .@"border-block-start-color", .@"border-bottom-color", .@"border-inline-end-color", .@"border-inline-start-color", .@"border-left-color", .@"border-right-color", .@"border-top-color", .color, .@"column-rule-color", .@"flood-color", .@"lighting-color", .@"outline-color", .@"stop-color", .@"text-decoration-color", .@"text-emphasis-color", .@"-webkit-text-fill-color" => true,
         else => false,
     };
 }
@@ -1661,10 +1670,27 @@ fn isDetailsSummary(element: *const Element) bool {
 }
 
 /// The UA stylesheet's value for `element`, when it isn't the initial value.
-fn uaDefaultValue(element: *const Element, id: properties.Id) ?[]const u8 {
-    return switch (id) {
-        .display => getDefaultDisplay(element),
-        .color => getDefaultColor(element),
+fn uaDefaultValue(arena: Allocator, element: *Element, id: properties.Id, frame: *const Frame) ?[]const u8 {
+    const margin: bool, const side: usize = switch (id) {
+        .display => return getDefaultDisplay(element),
+        .color => return getDefaultColor(element),
+        .@"margin-top" => .{ true, 0 },
+        .@"margin-right" => .{ true, 1 },
+        .@"margin-bottom" => .{ true, 2 },
+        .@"margin-left" => .{ true, 3 },
+        .@"padding-top" => .{ false, 0 },
+        .@"padding-right" => .{ false, 1 },
+        .@"padding-bottom" => .{ false, 2 },
+        .@"padding-left" => .{ false, 3 },
+        else => return null,
+    };
+    const ua = StyleManager.uaEdges(element, frame) orelse return null;
+    const edge = if (margin) ua.margin[side] else ua.padding[side];
+    return switch (edge.unit) {
+        .px => if (edge.value == 0) null else arena.print("{d}px", .{edge.value}) catch null,
+        .em => arena.print("{d}em", .{edge.value}) catch null,
+        // A margin's; a padding's is 0
+        .auto => if (margin) "auto" else null,
         else => null,
     };
 }
