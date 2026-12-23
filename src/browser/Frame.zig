@@ -491,7 +491,9 @@ pub fn deinit(self: *Frame) void {
             // don't try to free the frame again.
             iframe._window = null;
         }
+        const child_id = frame._frame_id;
         frame.deinit();
+        self._session.removeNavigation(child_id);
     }
 
     // The Page outlives an iframe or popup that re-navigates: don't leave its
@@ -896,7 +898,9 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             .timestamp_us = lp.datetime.microTimestamp(.boot),
         });
 
-        if (self.parent == null) {
+        // An iframe's first about:blank is the entry it was created with, which
+        // its first real navigation replaces.
+        if (self.parent == null or opts.reason != .initialFrameNavigation or !URL.isAboutBlank(request_url)) {
             const navigation = session.navigationFor(self);
             navigation._current_navigation_kind = opts.kind;
             try navigation.commitNavigation(self);
@@ -1183,9 +1187,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
             .navigation_type = .fragment,
         });
 
-        if (target.parent == null) {
-            try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
-        }
+        try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
 
         // `:target` matches off the fragment, which just changed.
         change.documentStateChanged(.target, target);
@@ -1228,9 +1230,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
             .navigation_type = .other,
         });
 
-        if (target.parent == null) {
-            try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
-        }
+        try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
 
         // `:target` matches off the fragment, which might have just changed.
         change.documentStateChanged(.target, target);
@@ -2419,6 +2419,9 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     try Frame.init(new_frame, frame_id, self.page, .{ .parent = self });
     errdefer new_frame.deinit();
 
+    try session.createNavigation(new_frame);
+    errdefer session.removeNavigation(frame_id);
+
     // until the navigate commits, the iframe is about:blank and inherits the parent's origin
     try new_frame.js.setOrigin(self.origin);
 
@@ -3110,7 +3113,8 @@ const RemoveNodeOpts = struct {
     // if it isn't AND null if the parent is cross-document. Why cross-document?
     // because a remove + add-to-another-document behaves like a distinct remove
     // + add. Where as a remove+add-to-the-same-document behaves more like a
-    // "move", e.g. it doesn't require idmap changes NOR disconnectedCallbacks.
+    // "move", e.g. it doesn't require idmap changes. Custom elements do get
+    // their disconnectedCallback, but it's queued by the insertion.
     reconnect_to: ?*Node,
     // Set to false when the caller queues its own combined mutation record
     notify_observers: bool = true,
@@ -3191,7 +3195,7 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
             // one's in their Build.connected, when they're in place.
             self.unlistMovedStyleSheets(child, old_root);
             // but it isn't a REAL disconnect (more like a move), so there's
-            // nothing else to do, e.g. no disconnectedCallback
+            // nothing else to do. The insertion queues the disconnectedCallback.
             return;
         }
         // The destination is detached: this is a real disconnect.
@@ -3479,6 +3483,8 @@ const InsertNodeOpts = struct {
     run_ready: bool = true,
     // The parent's root (parser only, avoids having to look it up)
     parser_root: ?*Node = null,
+    // Atomic move (moveBefore): custom elements aren't disconnected/connected
+    move: bool = false,
 };
 pub fn insertNodeRelative(self: *Frame, parent: *Node, child: *Node, relative: InsertNodeRelative, opts: InsertNodeOpts) !void {
     return self._insertNodeRelative(false, parent, child, relative, opts);
@@ -3646,7 +3652,10 @@ fn registerInserted(self: *Frame, parent_root: *Node, parent_is_connected: bool,
     if (!opts.adopting_to_new_document) {
         if (opts.previous_root) |previous_root| {
             if (previous_root == parent_root) {
-                // The child already belongs to this scope; nothing to do.
+                // The child already belongs to this scope
+                if (parent_is_connected and opts.move == false) {
+                    try self.enqueueReconnected(child);
+                }
                 return;
             }
             if (rootIsConnected(previous_root)) {
@@ -3659,8 +3668,9 @@ fn registerInserted(self: *Frame, parent_root: *Node, parent_is_connected: bool,
                         try new_id_map.add(el, id);
                     }
                 }
-                // but beause it was and stays connected, we don't trigger
-                // a connectedCallback.
+                if (parent_is_connected and opts.move == false) {
+                    try self.enqueueReconnected(child);
+                }
                 return;
             }
             // The child was in a detached tree (removeNode already cleaned a
@@ -3683,6 +3693,19 @@ fn registerInserted(self: *Frame, parent_root: *Node, parent_is_connected: bool,
             try Element.Html.Custom.enqueueConnectedCallbackOnElement(false, el, self);
             try Element.Html.Custom.enqueueShadowTreeCallbacks(el, .connected, self);
         }
+    }
+}
+
+// `child` was moved from one connected parent to another. The callbacks are
+// queued in pairs because reactions run per element: a parent gets both of its
+// callbacks before its child gets any.
+fn enqueueReconnected(self: *Frame, child: *Node) !void {
+    if (self.page_group.has_custom_elements == false) {
+        return;
+    }
+    var tw = TreeWalker.Full.Elements.init(child, .{});
+    while (tw.next()) |el| {
+        try Element.Html.Custom.enqueueReconnectedCallbacksOnElement(el, self);
     }
 }
 

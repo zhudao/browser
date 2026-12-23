@@ -296,6 +296,19 @@ pub fn enqueueDisconnectedCallbackOnElement(element: *Element, frame: *Frame) vo
     };
 }
 
+// Enqueues the disconnected + connected pair of an element that was moved
+// while connected, then those of its shadow tree.
+pub fn enqueueReconnectedCallbacksOnElement(element: *Element, frame: *Frame) error{OutOfMemory}!void {
+    enqueueDisconnectedCallbackOnElement(element, frame);
+    try enqueueConnectedCallbackOnElement(false, element, frame);
+
+    const shadow_root = element.hostedShadowRoot(frame) orelse return;
+    var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow_root.asNode(), .{});
+    while (tw.next()) |el| {
+        try enqueueReconnectedCallbacksOnElement(el, frame);
+    }
+}
+
 // Enqueues an atomic-move reaction (moveBefore). Unlike connect/disconnect there
 // is no dedup state to flip: a move always fires, and the element's connected
 // state is unchanged by the move. The element's shadow tree (if any) always
@@ -487,36 +500,36 @@ pub fn upgradeCandidates(candidates: []*Element, definition: *CustomElementDefin
 }
 
 // One shadow-including walk of the document: an element, then its shadow
-// tree, then its children. Candidates outside the document go last, in the
-// order they came.
+// tree, then its children. Candidates in another document go last.
 fn sortInTreeOrder(candidates: []*Element, frame: *Frame) !void {
-    var pending: std.AutoHashMapUnmanaged(*Element, void) = .empty;
-    try pending.ensureTotalCapacity(frame.call_arena, @intCast(candidates.len));
+    var pending: std.AutoArrayHashMapUnmanaged(*Element, void) = .empty;
+    try pending.ensureTotalCapacity(frame.call_arena, candidates.len);
     for (candidates) |element| {
         pending.putAssumeCapacity(element, {});
     }
 
-    var sorted: std.ArrayList(*Element) = try .initCapacity(frame.call_arena, candidates.len);
+    // pending has them all, so candidates can be overwritten
+    var sorted: std.ArrayList(*Element) = .initBuffer(candidates);
     collectInTreeOrder(frame.document.asNode(), &pending, &sorted, frame);
-    for (candidates) |element| {
-        if (pending.contains(element)) {
-            sorted.appendAssumeCapacity(element);
-        }
-    }
-    @memcpy(candidates, sorted.items);
+    sorted.appendSliceAssumeCapacity(pending.keys());
 }
 
-fn collectInTreeOrder(root: *Node, pending: *std.AutoHashMapUnmanaged(*Element, void), sorted: *std.ArrayList(*Element), frame: *Frame) void {
+fn collectInTreeOrder(root: *Node, pending: *std.AutoArrayHashMapUnmanaged(*Element, void), sorted: *std.ArrayList(*Element), frame: *Frame) void {
     var tw = TreeWalker.Full.Elements.init(root, .{});
     while (tw.next()) |element| {
-        if (pending.count() == 0) {
-            return;
-        }
-        if (pending.remove(element)) {
+        // skip the lookup for elements that can't be a candidate
+        const maybe_candidate = element._flags.builtin_undefined or element.is(Custom) != null;
+        if (maybe_candidate and pending.swapRemove(element)) {
             sorted.appendAssumeCapacity(element);
+            if (pending.count() == 0) {
+                return;
+            }
         }
         if (element.hostedShadowRoot(frame)) |shadow_root| {
             collectInTreeOrder(shadow_root.asNode(), pending, sorted, frame);
+            if (pending.count() == 0) {
+                return;
+            }
         }
     }
 }
@@ -564,9 +577,17 @@ fn upgradeBuiltIn(element: *Element, definition: *CustomElementDefinition, frame
         ls.deinit();
     };
 
-    var caught: js.TryCatch.Caught = .{};
-    _ = local.toLocal(definition.constructor).newInstance(&caught) catch |err| {
-        log.debug(.js, "custom builtin ctor", .{ .name = definition.name, .err = err, .caught = caught });
+    var try_catch: js.TryCatch = undefined;
+    try_catch.init(local);
+    defer try_catch.deinit();
+
+    _ = local.toLocal(definition.constructor).newInstanceThrow() catch |err| {
+        if (err != error.ExecutionTerminated) {
+            log.debug(.js, "custom builtin ctor", .{ .name = definition.name, .err = err });
+            if (try_catch.thrown()) |thrown| {
+                frame.window.reportException(thrown) catch {};
+            }
+        }
         return;
     };
 

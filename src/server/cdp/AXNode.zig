@@ -358,13 +358,17 @@ pub const Writer = struct {
         const list_type = parent.as(DOMNode.Element).getTag();
 
         const li = try self.registry.register(li_node);
+        const marker_id = try self.registry.listMarkerId(li);
 
-        // Write the ListMarker node. It has no DOM node, so no
-        // backendDOMNodeId.
+        // Write the ListMarker node with its own backendDOMNodeId, distinct
+        // from its <li>'s (like Chrome's ::marker pseudo-element).
         try w.beginObject();
 
         try w.objectField("nodeId");
-        try writeIdString(try self.registry.listMarkerId(li), w);
+        try writeIdString(marker_id, w);
+
+        try w.objectField("backendDOMNodeId");
+        try w.write(marker_id);
 
         try w.objectField("role");
         try self.writeAXValue(.{ .role = "ListMarker" }, w);
@@ -1391,6 +1395,12 @@ fn writeName(
 fn writeAccessibleNameFallback(node: *DOMNode, writer: *std.Io.Writer, frame: *const Frame) !void {
     var tw: TreeWalker.FlatExcludeSelf = .init(node, .{ .frame = frame });
     while (tw.next()) |child| {
+        if (child.is(DOMNode.Element)) |el| {
+            if (isAriaHidden(el)) {
+                tw.skipChildren();
+                continue;
+            }
+        }
         const parent = child.flatParent(frame).?;
         const in_svg = if (parent.is(DOMNode.Element)) |p| p.getTag() == .svg else false;
         if (in_svg and parent != node) {
@@ -1574,7 +1584,11 @@ fn writeLabelName(
     }
 
     if (Label.findWrappingLabel(el)) |wrap_label| {
-        if (try writeLabelInnerText(temp_arena, wrap_label, frame, w)) return .label_wrap;
+        if (wrap_label.is(Label)) |label| {
+            if (label.getControl() == el) {
+                if (try writeLabelInnerText(temp_arena, wrap_label, frame, w)) return .label_wrap;
+            }
+        }
     }
 
     return null;
@@ -2854,4 +2868,37 @@ test "AXNode: writer walks the flat tree" {
             break;
         }
     } else return error.HostNotFound;
+}
+
+test "AXNode: wrapping <label> only names its labeled control" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    {
+        var ls: @import("../../browser/js/js.zig").Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\document.body.innerHTML =
+            \\  '<label for="phone">Phone <input id="phone"> <button id="fr">France</button> <button id="es">Spain</button></label>' +
+            \\  '<label>Name <input id="name"> <button id="clear">Clear</button></label>';
+        , null);
+    }
+    const doc = frame.window._document;
+    var labels: Label.LabelByForIndex = .{};
+
+    const cases = [_]struct { id: []const u8, expected: []const u8 }{
+        .{ .id = "phone", .expected = "Phone France Spain" },
+        .{ .id = "fr", .expected = "France" },
+        .{ .id = "es", .expected = "Spain" },
+        .{ .id = "name", .expected = "Name Clear" },
+        .{ .id = "clear", .expected = "Clear" },
+    };
+    for (cases) |c| {
+        const el = doc.getElementById(c.id).?;
+        const axn = AXNode.fromNode(el.asNode());
+        const name = try axn.getName(frame, testing.arena_allocator, &labels);
+        try testing.expectEqual(c.expected, name.?);
+    }
 }

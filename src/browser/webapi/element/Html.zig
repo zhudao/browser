@@ -128,8 +128,14 @@ pub fn construct(new_target: js.Function, frame: *Frame) !*Element {
         if (frame._upgrading_consumed) {
             return error.TypeError;
         }
+        const element = node.is(Element) orelse return error.IllegalConstructor;
+        // A customized built-in has to extend its element's own interface,
+        // which is only HTMLElement for some (e.g. <abbr>).
+        if (element.is(Custom) == null and Frame.node_factory.isOwnInterface(element, Generic) == false) {
+            return error.TypeError;
+        }
         frame._upgrading_consumed = true;
-        return node.is(Element) orelse return error.IllegalConstructor;
+        return element;
     }
     return Frame.node_factory.constructCustomElement(frame, new_target);
 }
@@ -147,8 +153,12 @@ pub fn BuiltinConstructor(comptime Interface: type) type {
                 if (frame._upgrading_consumed) {
                     return error.TypeError;
                 }
+                const element = node.is(Element) orelse return error.TypeError;
+                if (Frame.node_factory.isOwnInterface(element, Interface) == false) {
+                    return error.TypeError;
+                }
                 frame._upgrading_consumed = true;
-                return node.is(Element) orelse return error.TypeError;
+                return element;
             }
             return Frame.node_factory.constructCustomizedBuiltIn(frame, new_target, Interface);
         }
@@ -1544,6 +1554,7 @@ pub const Build = struct {
 const testing = @import("../../../testing.zig");
 test "WebApi: HTML.event_listeners" {
     try testing.htmlRunner("element/html/event_listeners.html", .{});
+    try testing.htmlRunner("element/html/inline_handler_scope.html", .{});
 }
 test "WebApi: HTMLElement.props" {
     try testing.htmlRunner("element/html/htmlelement-props.html", .{});

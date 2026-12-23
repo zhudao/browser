@@ -2237,99 +2237,32 @@ pub fn classChanged(self: *StyleManager, el: *Element, old: ?[]const u8, new: ?[
         // changed. Unless the layout does: below drops only the boxes el
         // moves, an inline write all of them.
         if (self.ownValuesChanged(el, groups)) |changed| scoped: {
-            if (changed.reach.contains(.layout)) {
+            const own_reach = self.ratioReach(el, changed.reach);
+            if (own_reach.contains(.layout)) {
                 break :scoped;
             }
             const dropped = self.dropInheritors(el, &changed);
             if (dropped == false) {
                 break :scoped;
             }
-            if (changed.moves_box) {
-                self.inline_bumps += 1;
-                self.origin_memo = null;
-            }
-            if (changed.reach.contains(.heights)) {
-                self.heightWritten(el);
-            }
-            if (changed.reach.intersectWith(query_affecting_memos).count() != 0) {
+            if (own_reach.intersectWith(query_affecting_memos).count() != 0) {
                 self.markQueriesStale();
             }
+            self.boxWritten(el, own_reach, changed.moves_box);
             return true;
         }
     }
-    if (moves == .layout or groups.intersectWith(query_affecting_memos).count() != 0) {
-        self.markQueriesStale();
-    }
-    if (moves == .hit) {
-        self.inline_bumps += 1;
-    }
 
-    var memos: Memos = .empty;
-    var budget: usize = 0;
-    inline for (group_fields) |field| {
-        const group = &@field(self, field);
-        if (group.memo.count() != 0 and group.fresh(self.frame)) {
-            memos.insert(@field(Memo, field));
-            budget += group.memo.count();
-        }
-    }
-    if (budget == 0) {
-        if (moves == .layout) {
-            self.bumpLayout();
-        }
-        return true;
-    }
     const node = el.asNode();
-    const root = if (scope == .parent_subtree) node._parent orelse node else node;
-    if (self.droppedCovers(root)) {
-        // nothing under it was read since it was dropped, boxes included
-        return true;
+    if (groups.contains(.container)) {
+        subjects.container = el;
     }
-    // Boxes can move: the ones whose styles go, and what they push around.
-    // Unless no rule the classes are in declares anything that moves one:
-    // the layout memo and the hit bands then outlive the styles.
-    var boxes: BoxScope = if (moves == .layout) .init(self, &memos, &budget) else .{ .style_manager = self, .memos = &memos, .scoped = false };
-    keyed: {
-        // Or el's container-name or type can change what's under it finds
-        if (subjects.any or (groups.contains(.container) and self.containerChanged(el))) {
-            break :keyed;
-        }
-        // No changed class is a subject's own: root keeps its style, and so
-        // does what's under it but the rules' subjects, with what inherits
-        // from those.
-        // Looking for them costs more per element than dropping it, and
-        // like dropSubtree, past what's cached that's more than starting over
-        var visits = budget *| 8;
-        var tw = TreeWalker.Full.Elements.init(root, .{});
-        while (tw.next()) |under| {
-            if (visits == 0) {
-                return false;
-            }
-            visits -= 1;
-            if (under._flags.shadow_host) {
-                // what it reaches in there isn't known
-                break :keyed;
-            }
-            if (under.asNode() == root or subjects.matches(under) == false) {
-                continue;
-            }
-            boxes.restyled(under.asNode());
-            if (self.dropSubtree(under.asNode(), memos, &budget) == false) {
-                return false;
-            }
-            tw.tw.skipChildren();
-        }
-        return true;
-    }
-    boxes.restyled(root);
-    if (self.dropSubtree(root, memos, &budget) == false) {
-        return false;
-    }
-    if (moves == .layout) {
-        // droppedCovers answers for the boxes too, and these were kept
-        self.recordDropped(root);
-    }
-    return true;
+    return self.apply(.{
+        .boxes = moves,
+        .queries = moves == .layout or groups.intersectWith(query_affecting_memos).count() != 0,
+        .roots = &.{reachRoot(node, scope)},
+        .subjects = if (subjects.any) null else &subjects,
+    });
 }
 
 const OwnChange = struct {
@@ -2442,6 +2375,8 @@ const ClassSubjects = struct {
     any: bool = false,
     compounds: [4]*const Compounds = undefined,
     len: u8 = 0,
+    // The element, when its container-name or type can change
+    container: ?*Element = null,
 
     fn add(self: *ClassSubjects, style_manager: *const StyleManager, use: ClassUse) void {
         if (use.subjects == ClassUse.any_subject or self.len == self.compounds.len) {
@@ -2559,8 +2494,7 @@ pub fn focusChanged(self: *StyleManager, old: ?*Element, new: ?*Element) bool {
         }
     }
 
-    if (sizes) self.markQueriesStale();
-    return self.dropStateRoots(roots[0..len], sizes);
+    return self.apply(.state(roots[0..len], sizes));
 }
 
 // Walk only the elements whose :hover match flips. The common ancestors
@@ -2591,40 +2525,119 @@ pub fn hoverChanged(self: *StyleManager, old: *Element, new: *Element) bool {
         }
     }
     if (count == 0) return true;
-    if (sizes) self.markQueriesStale();
-    return self.dropStateRoots(roots[0..count], sizes);
+    return self.apply(.state(roots[0..count], sizes));
 }
 
-fn dropStateRoots(self: *StyleManager, roots: []const *Node, sizes: bool) bool {
-    var memos: Memos = .empty;
-    var budget: usize = 0;
-    inline for (group_fields) |field| {
-        const group = &@field(self, field);
-        if (group.memo.count() != 0 and group.fresh(self.frame)) {
-            memos.insert(@field(Memo, field));
-            budget += group.memo.count();
-        }
+// What a change to the cascade can reach, as its entry point worked it out.
+// apply does the rest, for all of them.
+const Change = struct {
+    // The groups whose values can change
+    groups: Memos = all_groups,
+    // What it does to the boxes of the elements it restyles
+    boxes: BoxReach,
+    // Whether a container query can answer differently
+    queries: bool,
+    // The subtrees that lose their styles
+    roots: []const *Node = &.{},
+    // Under a root, only these do. Null: everything
+    subjects: ?*const ClassSubjects = null,
+    // A tree change finds its own roots (see applyMove)
+    moved: ?*const Moved = null,
+
+    fn state(roots: []const *Node, sizes: bool) Change {
+        return .{ .boxes = if (sizes) .layout else .none, .queries = sizes, .roots = roots };
     }
-    if (budget == 0) {
-        if (sizes) self.bumpLayout();
+};
+
+const Moved = struct {
+    parent: *Node,
+    child: *Node,
+    previous: ?*Node,
+    next: ?*Node,
+    op: TreeChange,
+};
+
+// Drops what `change` reaches. False when that's everything, or costs more
+// than starting over: the caller reports a full style change.
+fn apply(self: *StyleManager, change: Change) bool {
+    if (change.queries) {
+        self.markQueriesStale();
+    }
+    if (change.boxes == .hit) {
+        self.inline_bumps += 1;
+    }
+    var drop = Drop.init(self, change.groups) orelse {
+        if (change.boxes == .layout) {
+            self.bumpLayout();
+        }
         return true;
+    };
+    if (change.moved) |moved| {
+        drop.includeBoxes();
+        return self.applyMove(moved, &drop);
     }
-    var boxes: BoxScope = if (sizes) .init(self, &memos, &budget) else .{ .style_manager = self, .memos = &memos, .scoped = false };
-    for (roots) |root| {
-        if (root._type == .document) {
-            return false;
-        }
+
+    // recordDropped speaks for every memo, the layout's included
+    const covers = change.boxes == .layout and change.groups.eql(all_groups);
+    var boxes_included = change.boxes != .layout;
+    for (change.roots) |root| {
         if (self.droppedCovers(root)) {
+            // nothing under it was read since it was dropped, boxes included
             continue;
         }
-        boxes.restyled(root);
-        if (self.dropSubtree(root, memos, &budget) == false) {
+        if (boxes_included == false) {
+            boxes_included = true;
+            drop.includeBoxes();
+        }
+        if (change.subjects) |subjects| {
+            switch (self.dropSubjects(root, subjects, &drop)) {
+                .dropped => continue,
+                .over_budget => return false,
+                .unknown => {},
+            }
+        }
+        if (drop.restyle(root) == false) {
             return false;
         }
-        // A partial drop leaves layout entries that a later size change must evict.
-        if (sizes) self.recordDropped(root);
+        if (covers) {
+            self.recordDropped(root);
+        }
     }
     return true;
+}
+
+// No changed class is a subject's own: root keeps its style, and so does
+// what's under it but the rules' subjects, with what inherits from those.
+// Unknown: root's whole subtree has to go.
+fn dropSubjects(self: *StyleManager, root: *Node, subjects: *const ClassSubjects, drop: *Drop) enum { dropped, over_budget, unknown } {
+    if (subjects.container) |el| {
+        // What's under it can find another container
+        if (self.containerChanged(el)) {
+            return .unknown;
+        }
+    }
+    // Looking for them costs more per element than dropping it, and
+    // like dropSubtree, past what's cached that's more than starting over
+    var visits = drop.budget *| 8;
+    var tw = TreeWalker.Full.Elements.init(root, .{});
+    while (tw.next()) |under| {
+        if (visits == 0) {
+            return .over_budget;
+        }
+        visits -= 1;
+        if (under._flags.shadow_host) {
+            // what it reaches in there isn't known
+            return .unknown;
+        }
+        if (under.asNode() == root or subjects.matches(under) == false) {
+            continue;
+        }
+        if (drop.restyle(under.asNode()) == false) {
+            return .over_budget;
+        }
+        tw.tw.skipChildren();
+    }
+    return .dropped;
 }
 
 // Where the drop starts for a match that flips on `node`
@@ -2696,25 +2709,21 @@ pub fn treeChanged(self: *StyleManager, parent: *Node, child: *Node, previous: ?
         return false;
     }
 
-    // A memo the next read clears anyway holds nothing to drop
-    var memos: Memos = .empty;
-    var budget: usize = 0;
-    inline for (group_fields) |field| {
-        const group = &@field(self, field);
-        if (group.memo.count() != 0 and group.fresh(self.frame)) {
-            memos.insert(@field(Memo, field));
-            budget += group.memo.count();
-        }
-    }
-    if (budget == 0) {
-        self.bumpLayout();
-        return true;
-    }
+    // Boxes move whatever the cascade does
+    return self.apply(.{
+        .boxes = .layout,
+        .queries = false, // marked above
+        .moved = &.{ .parent = parent, .child = child, .previous = previous, .next = next, .op = op },
+    });
+}
 
-    // Boxes move whatever the cascade does: the child's siblings and what
-    // its parent pushes around, then whatever gets restyled below.
-    var boxes: BoxScope = .init(self, &memos, &budget);
-    boxes.childMoved(parent, child, previous, next);
+fn applyMove(self: *StyleManager, moved: *const Moved, drop: *Drop) bool {
+    const parent = moved.parent;
+    const child = moved.child;
+
+    // The child's siblings and what its parent pushes around, then whatever
+    // gets restyled below.
+    drop.childMoved(moved);
 
     if ((self.focus_reach != null or self.focus_within_reach != null) and self.holdsFocus(child)) {
         // :focus-within on the ancestors
@@ -2736,42 +2745,36 @@ pub fn treeChanged(self: *StyleManager, parent: *Node, child: *Node, previous: ?
         // Changes batched between two reads: parent's subtree was dropped and
         // nothing filled since, but what this inserts can come with entries
         // (read while detached).
-        if (op == .inserted and self.dropSubtree(child, memos, &budget) == false) {
+        if (moved.op == .inserted and drop.subtree(child) == false) {
             return false;
         }
-    } else if (root != parent or (if (child.is(Element)) |el| self.readsAllSiblings(el, previous, next) or movesClosedDetailsSummary(parent, el) else false)) {
+    } else if (root != parent or (if (child.is(Element)) |el| self.readsAllSiblings(el, moved.previous, moved.next) or movesClosedDetailsSummary(parent, el) else false)) {
         // Widened (a :has() anchor, a form), or a match reads every sibling
         // and there are some, or a closed details' first summary can change:
         // everything under root, which batching can skip next time
-        if (op == .removed and self.dropSubtree(child, memos, &budget) == false) {
+        if (moved.op == .removed and drop.subtree(child) == false) {
             return false;
         }
-        boxes.restyled(root);
-        if (self.dropSubtree(root, memos, &budget) == false) {
+        if (drop.restyle(root) == false) {
             return false;
         }
         self.recordDropped(root);
     } else {
         // What moved, and the siblings whose matches read across the gap it
         // opened or closed. parent's own match doesn't change but for :empty.
-        if (self.dropSubtree(child, memos, &budget) == false) {
+        if (drop.subtree(child) == false) {
             return false;
         }
-        if (child._type == .element and self.dropSiblings(previous, next, &boxes, &budget) == false) {
+        if (child._type == .element and self.dropSiblings(moved.previous, moved.next, drop) == false) {
             return false;
         }
     }
     if (self.reads_empty and emptinessFlips(parent, child)) {
         // parent's :empty, and through `:empty + x` and `:empty ~ x` its later
         // siblings
-        boxes.restyled(parent);
-        if (self.dropSubtree(parent, memos, &budget) == false) {
-            return false;
-        }
-        var sibling = parent.nextSibling();
-        while (sibling) |s| : (sibling = s.nextSibling()) {
-            boxes.restyled(s);
-            if (self.dropSubtree(s, memos, &budget) == false) {
+        var node: ?*Node = parent;
+        while (node) |n| : (node = n.nextSibling()) {
+            if (drop.restyle(n) == false) {
                 return false;
             }
         }
@@ -2779,62 +2782,95 @@ pub fn treeChanged(self: *StyleManager, parent: *Node, child: *Node, previous: ?
     return true;
 }
 
-/// The boxes a tree or class change moves, when the layout memo can keep the
-/// rest: `memos` then drops a restyled element's entries with its styles.
-/// Once it can't (see boxesMoved), the whole layout memo goes, as it does
-/// when a caller returns false for a full style change.
-const BoxScope = struct {
+// The memos a change drops from, and the boxes it moves when the layout memo
+// can keep the rest: a restyled element's entries then go with its styles.
+// Once it can't (see boxesMoved), the whole layout memo goes, as it does
+// when a caller returns false for a full style change.
+const Drop = struct {
     style_manager: *StyleManager,
-    memos: *Memos,
-    scoped: bool,
+    memos: Memos,
+    // What's cached: visiting more elements costs more than starting over
+    budget: usize,
+    // Whether memos has the layout's, to keep up with the boxes that move
+    scoped: bool = false,
 
-    fn init(style_manager: *StyleManager, memos: *Memos, budget: *usize) BoxScope {
-        const scoped = style_manager.layoutMemoLive() and style_manager.unscoped_sizing == false;
-        if (scoped) {
-            memos.insert(.layout);
-            budget.* += style_manager.layout_memo.map.count();
-        } else {
-            style_manager.bumpLayout();
+    // Null when none of `groups` holds anything. A memo the next read clears
+    // anyway holds nothing to drop.
+    fn init(style_manager: *StyleManager, groups: Memos) ?Drop {
+        var memos: Memos = .empty;
+        var budget: usize = 0;
+        inline for (group_fields) |field| {
+            const group = &@field(style_manager, field);
+            if (groups.contains(@field(Memo, field)) and group.memo.count() != 0 and group.fresh(style_manager.frame)) {
+                memos.insert(@field(Memo, field));
+                budget += group.memo.count();
+            }
         }
-        return .{ .style_manager = style_manager, .memos = memos, .scoped = scoped };
+        if (budget == 0) {
+            return null;
+        }
+        return .{ .style_manager = style_manager, .memos = memos, .budget = budget };
     }
 
-    fn giveUp(self: *BoxScope) void {
+    // The change moves boxes
+    fn includeBoxes(self: *Drop) void {
+        const sm = self.style_manager;
+        if (sm.layoutMemoLive() and sm.unscoped_sizing == false) {
+            self.scoped = true;
+            self.memos.insert(.layout);
+            self.budget += sm.layout_memo.map.count();
+        } else {
+            sm.bumpLayout();
+        }
+    }
+
+    fn giveUp(self: *Drop) void {
         self.scoped = false;
         self.memos.remove(.layout);
         self.style_manager.bumpLayout();
     }
 
-    // `child` entered or left `parent`, between `previous` and `next`.
+    // `node`'s subtree loses its styles, where it is. False past the budget.
+    fn restyle(self: *Drop, node: *Node) bool {
+        self.restyled(node);
+        return self.subtree(node);
+    }
+
+    // The entries alone: the boxes around it are the caller's
+    fn subtree(self: *Drop, node: *Node) bool {
+        return self.style_manager.dropSubtree(node, self.memos, &self.budget);
+    }
+
+    // A child entered or left its parent.
     // Positions are counted in the flat tree, which is the DOM's only where
     // no shadow tree or slot is involved.
-    fn childMoved(self: *BoxScope, parent: *Node, child: *Node, previous: ?*Node, next: ?*Node) void {
+    fn childMoved(self: *Drop, moved: *const Moved) void {
         if (self.scoped == false) {
             return;
         }
         const sm = self.style_manager;
-        const el = parent.is(Element) orelse return self.giveUp();
-        if (el._flags.shadow_host or el.is(Element.Html.Slot) != null or child._flags.assigned_slot) {
+        const el = moved.parent.is(Element) orelse return self.giveUp();
+        if (el._flags.shadow_host or el.is(Element.Html.Slot) != null or moved.child._flags.assigned_slot) {
             return self.giveUp();
         }
 
         // The children before it keep their offsets. Text takes no position,
         // but can make its parent taller.
         var index: ?u32 = 0;
-        if (previousElement(previous)) |before| {
+        if (previousElement(moved.previous)) |before| {
             const last = sm.lastInFlow(el, before.as(Element)) orelse return self.giveUp();
             const entry = sm.layout_memo.map.getPtr(last);
             // Not placed: nothing after it is either
             index = if (entry) |e| (if (e.get(.offset) != null) e.position + 1 else null) else null;
         }
-        if (sm.boxesMoved(el, index, next, null) == false) {
+        if (sm.boxesMoved(el, index, moved.next, null) == false) {
             self.giveUp();
         }
     }
 
     // `node`'s subtree is about to lose its styles: its box can change in
     // any way, and so can the boxes inside it.
-    fn restyled(self: *BoxScope, node: *Node) void {
+    fn restyled(self: *Drop, node: *Node) void {
         if (self.scoped == false) {
             return;
         }
@@ -3119,7 +3155,7 @@ fn dropLayout(self: *StyleManager, root: *Node, dropped: Dropped) void {
         }
         if (self.layout_memo.map.getPtr(el)) |entry| {
             if (dropped.widths) {
-                inline for (.{ .box_width, .content_width, .full_content_width, .min_content_width, .scrollable_content_width, .row_fit, .grow_share }) |kind| {
+                inline for (.{ .box_width, .content_width, .full_content_width, .min_content_width, .scrollable_content_width, .row_fit }) |kind| {
                     entry.drop(kind);
                 }
                 entry.marks.sizes_others = false;
@@ -3192,7 +3228,9 @@ fn memoizedHeightDeclared(self: *StyleManager, el: *Element) bool {
         return false;
     }
     const stored = group.memo.getPtr(el) orelse return false;
-    return @TypeOf(group.*).load(stored.*).height.resolves();
+    const own = @TypeOf(group.*).load(stored.*);
+    // A sized flex-basis replaces it in a column, no shorter than the content
+    return own.height.resolves() and own.flex_sized_basis == false;
 }
 
 // Whether `child` entering or leaving between `previous` and `next` can
@@ -3247,18 +3285,18 @@ fn previousElement(from: ?*Node) ?*Node {
 // and `next`) whose match can change (see SiblingReads), with their subtrees.
 // Only the nearest ones: readsAllSiblings sent the rest to the parent's
 // subtree.
-fn dropSiblings(self: *StyleManager, previous: ?*Node, next: ?*Node, boxes: *BoxScope, budget: *usize) bool {
+fn dropSiblings(self: *StyleManager, previous: ?*Node, next: ?*Node, drop: *Drop) bool {
     var sibling = next;
     for (0..self.siblings.next) |i| {
         const s = nextElement(sibling) orelse break;
-        if (self.dropRestyled(s, i < self.siblings.next_subtrees, boxes, budget) == false) {
+        if (self.dropRestyled(s, i < self.siblings.next_subtrees, drop) == false) {
             return false;
         }
         sibling = s.nextSibling();
     }
     if (self.siblings.previous) {
         if (previousElement(previous)) |s| {
-            if (self.dropRestyled(s, self.siblings.previous_subtree, boxes, budget) == false) {
+            if (self.dropRestyled(s, self.siblings.previous_subtree, drop) == false) {
                 return false;
             }
         }
@@ -3270,15 +3308,15 @@ fn dropSiblings(self: *StyleManager, previous: ?*Node, next: ?*Node, boxes: *Box
 // box can change in any way, and so can the boxes inside it, which it sizes:
 // their layout goes either way. Without `subtree` the styles under it stay,
 // but for what inherits from it.
-fn dropRestyled(self: *StyleManager, node: *Node, subtree: bool, boxes: *BoxScope, budget: *usize) bool {
-    boxes.restyled(node);
+fn dropRestyled(self: *StyleManager, node: *Node, subtree: bool, drop: *Drop) bool {
+    drop.restyled(node);
     // What finds node as its container is under it
     if (subtree or self.containerChanged(node.as(Element))) {
-        return self.dropSubtree(node, boxes.memos.*, budget);
+        return drop.subtree(node);
     }
     const el = node.as(Element);
     var layout: Memos = .empty;
-    var it = boxes.memos.iterator();
+    var it = drop.memos.iterator();
     while (it.next()) |memo| {
         switch (memo) {
             .layout, .heights => layout.insert(memo),
@@ -3295,7 +3333,7 @@ fn dropRestyled(self: *StyleManager, node: *Node, subtree: bool, boxes: *BoxScop
     if (layout.count() == 0) {
         return true;
     }
-    return self.dropSubtree(node, layout, budget);
+    return self.dropSubtree(node, layout, &drop.budget);
 }
 
 /// The entries a full style change drops: those the next read would
@@ -3499,6 +3537,14 @@ fn dropSubtree(self: *StyleManager, root: *Node, memos: Memos, budget: *usize) b
 const Memo = enum { visibility, geometry, touch_action, text, text_wrap, grid, container, transform, enclosure, layout, heights };
 const Memos = std.EnumSet(Memo);
 
+const all_groups: Memos = blk: {
+    var memos: Memos = .empty;
+    for (group_fields) |field| {
+        memos.insert(@field(Memo, field));
+    }
+    break :blk memos;
+};
+
 comptime {
     for (group_fields) |field| {
         _ = @field(Memo, field);
@@ -3632,34 +3678,16 @@ fn customChanged(self: *StyleManager, el: *Element, reach: Memos) bool {
     if (reach.count() == 0) {
         return true;
     }
-    self.origin_memo = null;
     const moves: BoxReach = .ofMemos(reach);
-    if (moves == .hit) {
-        self.inline_bumps += 1;
+    if (moves != .none) {
+        self.origin_memo = null;
     }
-    var memos: Memos = .empty;
-    var budget: usize = 0;
-    inline for (group_fields) |field| {
-        const group = &@field(self, field);
-        if (reach.contains(@field(Memo, field)) and group.memo.count() != 0 and group.fresh(self.frame)) {
-            memos.insert(@field(Memo, field));
-            budget += group.memo.count();
-        }
-    }
-    if (budget == 0) {
-        if (moves == .layout) {
-            self.bumpLayout();
-        }
-        return true;
-    }
-    const root = el.asNode();
-    if (self.droppedCovers(root)) {
-        return true;
-    }
-    // recordDropped speaks for every memo: only those in reach go here
-    var boxes: BoxScope = if (moves == .layout) .init(self, &memos, &budget) else .{ .style_manager = self, .memos = &memos, .scoped = false };
-    boxes.restyled(root);
-    return self.dropSubtree(root, memos, &budget);
+    return self.apply(.{
+        .groups = reach.intersectWith(all_groups),
+        .boxes = moves,
+        .queries = false, // the callers marked them
+        .roots = &.{el.asNode()},
+    });
 }
 
 // The memos a style attribute's declarations reach
@@ -3704,40 +3732,51 @@ fn nextReaching(it: *CssParser.DeclarationsIterator, memo: Memo) ?Reaching {
 }
 
 fn invalidateInline(self: *StyleManager, el: *Element, reach_: Memos, moves_box: bool) void {
+    const reach = self.ratioReach(el, reach_);
+    inline for (group_fields) |field| {
+        const group = &@field(self, field);
+        // A stale memo: the next read clears it
+        if (reach.contains(@field(Memo, field)) and group.fresh(self.frame)) {
+            if (comptime @TypeOf(group.*).inherits) {
+                self.dropInherited(&group.memo, el.asNode());
+            } else {
+                // el1.style.width = '100px' might change the bounding
+                // rect of its parent or children, but not their styles.
+                _ = group.memo.remove(el);
+            }
+        }
+    }
+    self.boxWritten(el, reach, moves_box);
+}
+
+// el's own values in `reach` changed, and their entries are up to date or
+// gone: the boxes that follow them. The callers marked the container answers
+// stale.
+fn boxWritten(self: *StyleManager, el: *Element, reach: Memos, moves_box: bool) void {
+    if (moves_box) {
+        if (reach.count() != 0) {
+            self.inline_bumps += 1;
+        }
+        self.origin_memo = null;
+        self.origin_bumps += 1;
+    }
+    if (reach.contains(.layout)) {
+        self.layout_bumps += 1;
+    }
+    if (reach.contains(.heights)) {
+        self.heightWritten(el);
+    }
+}
+
+// An aspect ratio turns a height into a width (see declaredSize): what
+// reaches the heights then reaches the layout.
+fn ratioReach(self: *StyleManager, el: *Element, reach_: Memos) Memos {
     var reach = reach_;
     if (reach.contains(.heights) and self.hadAspectRatio(el)) {
-        // The ratio turns the height into a width (see declaredSize)
         reach.remove(.heights);
         reach.insert(.layout);
     }
-    if (moves_box and reach.count() != 0) {
-        self.inline_bumps += 1;
-    }
-    self.origin_memo = null;
-    if (moves_box) {
-        self.origin_bumps += 1;
-    }
-    var it = reach.iterator();
-    while (it.next()) |memo| {
-        switch (memo) {
-            // The callers marked the container answers stale
-            .layout => self.layout_bumps += 1,
-            .heights => self.heightWritten(el),
-            inline else => |m| {
-                const group = &@field(self, @tagName(m));
-                // A stale memo: the next read clears it
-                if (group.fresh(self.frame)) {
-                    if (comptime @TypeOf(group.*).inherits) {
-                        self.dropInherited(&group.memo, el.asNode());
-                    } else {
-                        // el1.style.width = '100px' might change the bounding
-                        // rect of its parent or children, but not their styles.
-                        _ = group.memo.remove(el);
-                    }
-                }
-            },
-        }
-    }
+    return reach;
 }
 
 // Whether a write of el's transform left it at the same height, as a
@@ -4057,12 +4096,16 @@ fn heightWritten(self: *StyleManager, el: *Element) void {
         // html and body take the document's height, so they never stop it,
         // nor does a display: contents parent: its children are its box
         // parent's (see layout.throughBox)
-        if (parent.isRootContainer() == false and self.generatesBox(parent) and (entry.fixedHeight() or parent.getElementAxis(self.frame, .height).explicit)) {
+        if (parent.isRootContainer() == false and self.generatesBox(parent) and (entry.fixedHeight() or (parent.getElementAxis(self.frame, .height).explicit and self.hasSizedBasis(parent) == false))) {
             return;
         }
         self.boxHeightChanged(parent, entry);
     }
     self.extent_bumps += 1;
+}
+
+fn hasSizedBasis(self: *StyleManager, el: *Element) bool {
+    return self.geometry.ownProp(self.arena.allocator(), el, "flex_sized_basis", self.frame);
 }
 
 // el's height can change: a definite one's descendants may have taken
@@ -5535,18 +5578,35 @@ pub fn flexWraps(self: *StyleManager, el: *Element) bool {
     return row.display == .flex and !row.flex_column and row.flex_wrap;
 }
 
-/// A flex item that grows from a zero basis (`flex: 1`).
-pub fn growsFromZero(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    const zero_basis, const grow = self.geometry.ownPair(self.arena.allocator(), el, "flex_zero_basis", "flex_grow", self.frame);
-    return zero_basis and grow;
-}
+/// A flex item's flex-basis: its size on the main axis before it flexes.
+pub const FlexBasis = union(enum) {
+    // Its width or height
+    auto,
+    // Its content's size, whatever its width or height
+    content,
+    px: f64,
+    percent: Percent,
+};
 
-pub fn flexZeroBasis(self: *StyleManager, el: *Element) bool {
+pub fn flexBasis(self: *StyleManager, el: *Element) FlexBasis {
     self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    return self.geometry.ownProp(self.arena.allocator(), el, "flex_zero_basis", self.frame);
+    self.rebuildIfDirty() catch return .auto;
+    const zero, const sized = self.geometry.ownPair(self.arena.allocator(), el, "flex_zero_basis", "flex_sized_basis", self.frame);
+    if (zero) {
+        return .{ .px = 0 };
+    }
+    if (sized == false) {
+        return .auto;
+    }
+    const basis = self.grid.ownProp(self.arena.allocator(), el, "flex_basis", self.frame);
+    if (basis.percentage()) |percent| {
+        return .{ .percent = percent };
+    }
+    if (basis.resolve(self, el)) |px| {
+        // a calc() can go below 0, a basis can't
+        return .{ .px = @max(0, px) };
+    }
+    return if (basis.unit == .content) .content else .auto;
 }
 
 pub fn itemGrows(self: *StyleManager, el: *Element) bool {
@@ -6656,10 +6716,9 @@ fn widthLimit(self: *StyleManager, el: *Element, length: Length) ?BoxLength {
     return .{ .px = length.resolve(self, el) orelse return null };
 }
 
-// row_fit is how a flex row's items fit it (layout.rowFit), and grow_share
-// what each of its growing items gets (layout.rowGrowShare), not widths.
+// row_fit is how a flex row's items fit it (layout.rowFit), not a width.
 // Offsets aren't a kind: see getCachedOffset.
-pub const LayoutKind = enum { box_width, content_width, full_content_width, min_content_width, scrollable_content_width, row_fit, grow_share, box_height, content_height };
+pub const LayoutKind = enum { box_width, content_width, full_content_width, min_content_width, scrollable_content_width, row_fit, box_height, content_height };
 
 /// Element's computed layout (see layout.zig), valid for one layout version.
 const LayoutMemo = struct {
@@ -7180,7 +7239,7 @@ const HitBands = struct {
 };
 
 // Every change that can move a box bumps one of these. A scoped tree, class
-// or focus change does through BoxScope: extent_bumps when the layout memo
+// or focus change does through Drop: extent_bumps when the layout memo
 // kept the rest, layout_bumps when it couldn't.
 fn hitVersion(self: *const StyleManager) usize {
     return self.extentVersion() + self.inline_bumps + self.scroll_bumps;
@@ -9490,7 +9549,7 @@ pub const Length = packed struct(u36) {
 
     // for space-saving, calc() is reduced to one relative term and a px term,
     // allowing us to store both directly.
-    const Unit = enum(u4) { auto, content, px, vw, vh, percent, em, rem, calc_percent, calc_vw, calc_vh, calc_em, calc_rem };
+    const Unit = enum(u4) { auto, content, px, vw, vh, vmin, vmax, percent, em, rem, calc_percent, calc_vw, calc_vh, calc_em, calc_rem };
 
     fn parse(text: []const u8) Length {
         if (isIntrinsic(text)) {
@@ -9504,6 +9563,11 @@ pub const Length = packed struct(u36) {
             return .{};
         }
         return fromParsed(parsed);
+    }
+
+    fn parseBasis(text: []const u8) Length {
+        const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+        return if (std.ascii.eqlIgnoreCase(trimmed, "content")) .{ .unit = .content } else .parse(trimmed);
     }
 
     // An inset or a padding: it has no intrinsic sizes, and an inset may be
@@ -9527,7 +9591,7 @@ pub const Length = packed struct(u36) {
 
     fn fromParsed(parsed: units.Parsed) Length {
         return switch (parsed.unit) {
-            inline .vw, .vh, .em, .rem => |unit| .{ .value = @floatCast(parsed.value), .unit = @field(Unit, @tagName(unit)) },
+            inline .vw, .vh, .vmin, .vmax, .em, .rem => |unit| .{ .value = @floatCast(parsed.value), .unit = @field(Unit, @tagName(unit)) },
             .percentage => .{ .value = @floatCast(parsed.value), .unit = .percent },
             else => .{
                 .value = @floatCast(parsed.value * (units.absoluteLengthFactor(parsed.unit) orelse return .{})),
@@ -9548,6 +9612,14 @@ pub const Length = packed struct(u36) {
     // auto, or a reset's 0
     fn isNone(self: Length) bool {
         return self.unit == .auto or (self.unit == .px and self.value == 0);
+    }
+
+    // A 0 in any unit, but for a calc()'s
+    fn isZero(self: Length) bool {
+        return switch (self.unit) {
+            .px, .percent, .em, .rem, .vw, .vh, .vmin, .vmax => self.value == 0,
+            else => false,
+        };
     }
 
     // Whether resolve() gives a value
@@ -9573,7 +9645,7 @@ pub const Length = packed struct(u36) {
     /// instructions)
     noinline fn resolveRelative(self: Length, style_manager: *StyleManager, el: *Element) f64 {
         return switch (self.unit) {
-            .vw, .vh, .em, .rem => self.value * unitSize(self.unit, style_manager, el),
+            .vw, .vh, .vmin, .vmax, .em, .rem => self.value * unitSize(self.unit, style_manager, el),
             .calc_vw, .calc_vh, .calc_em, .calc_rem => {
                 const terms = Calc.unpack(self.value);
                 return terms.px + terms.coefficient * unitSize(self.unit, style_manager, el);
@@ -9599,6 +9671,8 @@ pub const Length = packed struct(u36) {
         return switch (unit) {
             .vw, .calc_vw => style_manager.viewportUnit(.width),
             .vh, .calc_vh => style_manager.viewportUnit(.height),
+            .vmin => @min(style_manager.viewportUnit(.width), style_manager.viewportUnit(.height)),
+            .vmax => @max(style_manager.viewportUnit(.width), style_manager.viewportUnit(.height)),
             .em, .calc_em => style_manager.computedFontSize(el),
             .rem, .calc_rem => style_manager.computedFontSize(style_manager.frame.document.getDocumentElement()),
             else => unreachable,
@@ -10283,7 +10357,9 @@ const Geometry = struct {
         overflow_x_couples: ?bool = null,
         overflow_y_couples: ?bool = null,
         flex_grow: ?bool = null,
+        // Its flex-basis is 0, or a size the Grid group has. Neither: auto.
         flex_zero_basis: ?bool = null,
+        flex_sized_basis: ?bool = null,
         flex_no_shrink: ?bool = null,
         overflow_y_scrolls: ?bool = null,
         overscroll_x_contains: ?bool = null,
@@ -10325,7 +10401,7 @@ const Geometry = struct {
                     self.overflow_x_clips = overflowClips(value);
                     self.overflow_x_couples = overflowCouples(value);
                 },
-                .@"flex-basis" => self.flex_zero_basis = isZeroBasis(value),
+                .@"flex-basis" => self.setBasis(.parseBasis(value)),
                 .@"flex-grow" => {
                     self.flex_grow = flexGrows(value);
                 },
@@ -10335,9 +10411,10 @@ const Geometry = struct {
                     }
                 },
                 .flex => {
-                    self.flex_zero_basis = flexShorthandZeroBasis(value);
-                    self.flex_grow = flexShorthandGrows(value);
-                    self.flex_no_shrink = flexShorthandNoShrink(value);
+                    const flex: Flex = .parse(value);
+                    self.setBasis(flex.basis);
+                    self.flex_grow = flex.grows;
+                    self.flex_no_shrink = flex.shrinks == false;
                 },
                 .margin => {
                     const sides = boxSides(value, Length.parseMargin) orelse return;
@@ -10564,48 +10641,51 @@ const Geometry = struct {
             return if (number >= 0) number else null;
         }
 
-        fn isZeroBasis(value: []const u8) bool {
-            const basis = Length.parse(value);
-            return switch (basis.unit) {
-                .px, .percent, .em, .rem, .vw, .vh => basis.value == 0,
-                else => false,
-            };
+        fn setBasis(self: *Declared, basis: Length) void {
+            self.flex_zero_basis = basis.isZero();
+            self.flex_sized_basis = basis.isZero() == false and basis.unit != .auto;
         }
 
-        // A numeric shorthand with no basis expands to a zero percentage.
-        fn flexShorthandZeroBasis(value: []const u8) bool {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            const first = it.next() orelse return false;
-            if (flexFactor(first) == null) return isZeroBasis(first);
-            const second = it.next() orelse return true;
-            if (flexFactor(second) == null) return isZeroBasis(second);
-            const third = it.next() orelse return true;
-            return isZeroBasis(third);
-        }
+        const Flex = struct {
+            grows: bool,
+            shrinks: bool,
+            basis: Length,
 
-        // `flex: <grow> [<shrink>] [<basis>]`; `auto` grows, `none` and
-        // `initial` don't, and a lone width (`flex: 200px`) is a basis.
-        fn flexShorthandGrows(value: []const u8) bool {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            const first = it.next() orelse return false;
-            if (std.ascii.eqlIgnoreCase(first, "auto")) return true;
-            return flexGrows(first);
-        }
-
-        // Only `none` and an explicit 0 shrink factor stop the shrinking; an
-        // omitted shrink is 1. The shrink is the number after the grow.
-        fn flexShorthandNoShrink(value: []const u8) bool {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            const first = it.next() orelse return false;
-            if (std.ascii.eqlIgnoreCase(first, "none")) {
-                return true;
+            // `none | auto | <flex-grow> <flex-shrink>? || <flex-basis>`
+            fn parse(value: []const u8) Flex {
+                const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+                if (std.ascii.eqlIgnoreCase(trimmed, "none")) {
+                    return .{ .grows = false, .shrinks = false, .basis = .{} };
+                }
+                if (std.ascii.eqlIgnoreCase(trimmed, "auto")) {
+                    return .{ .grows = true, .shrinks = true, .basis = .{} };
+                }
+                for ([_][]const u8{ "initial", "inherit", "unset", "revert", "revert-layer" }) |keyword| {
+                    if (std.ascii.eqlIgnoreCase(trimmed, keyword)) {
+                        return .{ .grows = false, .shrinks = true, .basis = .{} };
+                    }
+                }
+                var grows: ?bool = null;
+                var shrinks: ?bool = null;
+                var basis: ?Length = null;
+                var it: Components = .{ .value = trimmed };
+                while (it.next()) |token| {
+                    const factor = flexFactor(token) orelse {
+                        basis = .parseBasis(token);
+                        continue;
+                    };
+                    if (grows == null) {
+                        grows = factor > 0;
+                    } else if (shrinks == null) {
+                        shrinks = factor > 0;
+                    } else {
+                        // A unitless 0 after both factors
+                        basis = .{ .unit = .px };
+                    }
+                }
+                return .{ .grows = grows orelse true, .shrinks = shrinks orelse true, .basis = basis orelse .{ .unit = .percent } };
             }
-            if (flexFactor(first) == null) {
-                return false;
-            }
-            const second = it.next() orelse return false;
-            return flexFactor(second) == 0;
-        }
+        };
 
         // Null for an invalid value, which drops the declaration.
         // Null for an invalid value, which drops the declaration, and for
@@ -10774,7 +10854,7 @@ const Geometry = struct {
         return .{ .value = value, .unit = if (percent) .percent else .px };
     }
 
-    const Computed = packed struct(u759) {
+    const Computed = packed struct(u760) {
         overflow_x_scrolls: bool = false,
         overflow_x_clips: bool = false,
         overflow_y_clips: bool = false,
@@ -10782,6 +10862,7 @@ const Geometry = struct {
         overflow_y_couples: bool = false,
         flex_grow: bool = false,
         flex_zero_basis: bool = false,
+        flex_sized_basis: bool = false,
         flex_no_shrink: bool = false,
         overflow_y_scrolls: bool = false,
         overscroll_x_contains: bool = false,
@@ -11477,7 +11558,7 @@ pub const Container = struct {
 const Grid = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-auto-flow", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "justify-items", "justify-self" };
+        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-auto-flow", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "justify-items", "justify-self", "flex", "flex-basis" };
         const reaches = [_]Reach.Field{};
 
         tracks: ?u8 = null,
@@ -11490,9 +11571,12 @@ const Grid = struct {
         column_gap: ?Length = null,
         justify_items: ?SelfAlignment = null,
         justify_self: ?SelfAlignment = null,
+        flex_basis: ?Length = null,
 
         fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
             switch (id) {
+                .flex => self.setBasis(Geometry.Declared.Flex.parse(value).basis),
+                .@"flex-basis" => self.setBasis(.parseBasis(value)),
                 .@"justify-items" => self.justify_items = SelfAlignment.parse(value),
                 .@"justify-self" => self.justify_self = SelfAlignment.parse(value),
                 // row [column]
@@ -11550,6 +11634,14 @@ const Grid = struct {
                     }
                 },
                 else => {},
+            }
+        }
+
+        // Read only when Geometry's flex_sized_basis says there's one: the
+        // others, `flex: 1` most of all, aren't worth tracking a rule for
+        fn setBasis(self: *Declared, basis: Length) void {
+            if (basis.isZero() == false and basis.unit != .auto) {
+                self.flex_basis = basis;
             }
         }
 
@@ -11687,7 +11779,7 @@ const Grid = struct {
         }
     };
 
-    const Computed = packed struct(u127) {
+    const Computed = packed struct(u163) {
         tracks: u8 = 0,
         fill_px: u16 = 0,
         flow_column: bool = false,
@@ -11700,6 +11792,8 @@ const Grid = struct {
         // `normal` stretches
         justify_items: SelfAlignment = .stretch,
         justify_self: SelfAlignment = .auto,
+        // A flex item's: here and not with its width, which every box has
+        flex_basis: Length = .{},
     };
 };
 
@@ -11834,7 +11928,23 @@ const Var = struct {
 };
 
 const Declarations = struct {
-    const names = Visibility.Declared.names ++ Geometry.Declared.names ++ TouchAction.Declared.names ++ Text.Declared.names ++ TextWrap.Declared.names ++ Grid.Declared.names ++ Container.Declared.names ++ Transform.Declared.names ++ Enclosure.Declared.names;
+    // Once each: two groups can read the same property (`flex`)
+    const names = blk: {
+        @setEvalBranchQuota(100_000);
+        const all = Visibility.Declared.names ++ Geometry.Declared.names ++ TouchAction.Declared.names ++ Text.Declared.names ++ TextWrap.Declared.names ++ Grid.Declared.names ++ Container.Declared.names ++ Transform.Declared.names ++ Enclosure.Declared.names;
+        var unique: [all.len][]const u8 = undefined;
+        var len: usize = 0;
+        next: for (all) |name| {
+            for (unique[0..len]) |seen| {
+                if (std.mem.eql(u8, seen, name)) {
+                    continue :next;
+                }
+            }
+            unique[len] = name;
+            len += 1;
+        }
+        break :blk unique[0..len].*;
+    };
 
     visibility: Visibility.Declared = .{},
     geometry: Geometry.Declared = .{},
@@ -12170,7 +12280,7 @@ fn Slots(comptime Declared: type) type {
             std.debug.assert(Declared.names.len < untracked);
             var result: [properties.known_count]u8 = @splat(untracked);
             for (ids, 0..) |id, i| {
-                // A name in two groups' lists would only reach the last
+                // A name listed twice would only reach the last
                 std.debug.assert(result[@backingInt(id)] == untracked);
                 result[@backingInt(id)] = i;
             }
@@ -13132,6 +13242,8 @@ fn parseFontSize(self: *StyleManager, source: anytype, raw: []const u8, parent: 
         .rem => self.rootFontSize(source, parent, hops),
         .vw => self.viewportUnit(.width),
         .vh => self.viewportUnit(.height),
+        .vmin => @min(self.viewportUnit(.width), self.viewportUnit(.height)),
+        .vmax => @max(self.viewportUnit(.width), self.viewportUnit(.height)),
         else => return null,
     };
     const size = parsed.value * factor;
@@ -15879,7 +15991,7 @@ test "StyleManager: calc() reduces to px and one relative term" {
 }
 
 test "StyleManager: records: the layout memo keeps each kind apart" {
-    try testing.expectEqual(104, @sizeOf(Records(LayoutMemo.Entry).Entry));
+    try testing.expectEqual(96, @sizeOf(Records(LayoutMemo.Entry).Entry));
 
     const frame = try testing.createFrame();
     defer testing.test_session.closeAllPages();
@@ -16333,6 +16445,19 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
         \\.row { display: contents } .same { display: contents } .ib { float: left; width: 50px; height: 12px }
         \\.wide { float: right; width: 200px; height: 20px } .on { clear: both; height: 6px }
         \\.abs { position: absolute; top: 3px } .hid { display: none } .row > span { display: block; height: 4px }
+        ,
+        // Wrapping rows narrower than their items, which shrink to them
+        \\.blk { height: 10px } .tall { height: 30px; min-width: 150px } .box { width: 260px; padding-left: 30px }
+        \\.row { display: flex; flex-wrap: wrap; width: 120px } .on.row { width: auto } .same { flex-shrink: 0 }
+        \\.wide { width: 200px } .on { margin-left: 15px } .ib { width: 70px; height: 12px } .wide > .blk { width: 180px }
+        \\.abs { position: absolute } .hid { display: none } .same.row { flex-wrap: nowrap } .on + .wide { min-width: 0 }
+        ,
+        // Rows and columns whose items have a flex-basis, with and without a
+        // declared size of their own
+        \\.blk { height: 10px; flex: 1 1 50px } .tall { height: 90px; flex-basis: 40px } .box { width: 200px; height: 150px }
+        \\.row { display: flex } .on.row { flex-direction: column } .same { flex: 0 0 30%; min-width: 0 }
+        \\.wide { width: 200px; flex-basis: 120px } .on { flex: 1 } .ib { width: 70px; height: 12px } .same.row { flex-wrap: wrap }
+        \\.abs { position: absolute } .hid { display: none } .on + .tall { flex: none } .wide > .ib { flex-basis: content }
         ,
         // The UA's margins and paddings (see ua_tags), and declarations that
         // beat them

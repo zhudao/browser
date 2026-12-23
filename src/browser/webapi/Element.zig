@@ -2565,8 +2565,8 @@ fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: Sc
         const top = block.delta(target.y, self.boxAxis(frame, .height), box.y, container.clientAxis(frame, .height));
         if (left != 0 or top != 0) {
             _ = container.writeScroll(.{ .by = .{
-                .left = if (left != 0) @intFromFloat(left) else null,
-                .top = if (top != 0) @intFromFloat(top) else null,
+                .left = if (left != 0) std.math.lossyCast(i32, left) else null,
+                .top = if (top != 0) std.math.lossyCast(i32, top) else null,
             } }, frame) catch {};
         }
     }
@@ -2670,8 +2670,7 @@ fn clampScroll(self: *Element, frame: *Frame, comptime axis: Axis, target: i64) 
     if (clamped < 0) {
         clamped = 0;
     } else if (self.scrollExtent(frame, axis)) |extent| {
-        const max: i64 = @floor(extent);
-        clamped = @min(clamped, max);
+        clamped = @min(clamped, std.math.lossyCast(i64, @floor(extent)));
     }
     return @intCast(@min(clamped, std.math.maxInt(u32)));
 }
@@ -3155,7 +3154,7 @@ pub const JsApi = struct {
         fn wrap(self: *const Element) []const u8 {
             return self.getSlot() orelse "";
         }
-    }.wrap, Element.setSlot, .{ .ce_reactions = true });
+    }.wrap, Element.setSlot, .{ .ce_reactions = true, .unscopable = true });
     pub const role = ariaAccessor("role");
     pub const ariaAtomic = ariaAccessor("aria-atomic");
     pub const ariaAutoComplete = ariaAccessor("aria-autocomplete");
@@ -3268,14 +3267,14 @@ pub const JsApi = struct {
             .serializable = init.serializable,
         }, frame);
     }
-    pub const replaceChildren = bridge.function(Element.replaceChildren, .{ .ce_reactions = true });
-    pub const replaceWith = bridge.function(Element.replaceWith, .{ .ce_reactions = true });
-    pub const remove = bridge.function(Element.remove, .{ .ce_reactions = true });
-    pub const append = bridge.function(Element.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(Element.prepend, .{ .ce_reactions = true });
+    pub const replaceChildren = bridge.function(Element.replaceChildren, .{ .ce_reactions = true, .unscopable = true });
+    pub const replaceWith = bridge.function(Element.replaceWith, .{ .ce_reactions = true, .unscopable = true });
+    pub const remove = bridge.function(Element.remove, .{ .ce_reactions = true, .unscopable = true });
+    pub const append = bridge.function(Element.append, .{ .ce_reactions = true, .unscopable = true });
+    pub const prepend = bridge.function(Element.prepend, .{ .ce_reactions = true, .unscopable = true });
     pub const moveBefore = bridge.function(Element.moveBefore, .{ .ce_reactions = true });
-    pub const before = bridge.function(Element.before, .{ .ce_reactions = true });
-    pub const after = bridge.function(Element.after, .{ .ce_reactions = true });
+    pub const before = bridge.function(Element.before, .{ .ce_reactions = true, .unscopable = true });
+    pub const after = bridge.function(Element.after, .{ .ce_reactions = true, .unscopable = true });
     pub const firstElementChild = bridge.accessor(Element.firstElementChild, null, .{});
     pub const lastElementChild = bridge.accessor(Element.lastElementChild, null, .{});
     pub const nextElementSibling = bridge.accessor(Element.nextElementSibling, null, .{});

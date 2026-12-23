@@ -49,11 +49,10 @@ pub const driver_guidance =
     \\  scope, returns the full document (doctype + document element) —
     \\  the canonical way to capture a fixture. Verbose; use only when
     \\  you need attributes markdown discards.
-    \\- `markdown`, `tree` and `html` also accept a `url`: they navigate to it
-    \\  AND read it in a single call. Prefer `markdown {url}` over a separate
-    \\  `goto` then `markdown` — a standalone `goto` is an extra page load and
-    \\  an extra round-trip for no added information. (`extract` reads the
-    \\  current page only, so navigate with one of the above first.)
+    \\- `markdown`, `tree`, `html` and `extract` also accept a `url`: they
+    \\  navigate to it AND read it in a single call. Prefer `markdown {url}`
+    \\  over a separate `goto` then `markdown` — a standalone `goto` is an
+    \\  extra page load and an extra round-trip for no added information.
     \\
     \\Workflow:
     \\- Inspect before interacting (tree / interactiveElements /
@@ -183,7 +182,8 @@ pub const save_synthesis_prompt =
 /// script. The agent's `/save` covers all of this via its skill doc instead.
 pub const save_script_rules =
     \\Script rules:
-    \\- `Page` is the only global. `new Page()` makes a page; `await page.goto(url)`
+    \\- `Page` is the only global (standard ECMAScript built-ins only — no `URL`,
+    \\  `URLSearchParams`, `fetch`, or Node APIs). `new Page()` makes a page; `await page.goto(url)`
     \\  navigates it. `goto` and `evaluate` are async — always `await` them. Every
     \\  other builtin is a synchronous method on that page: `const data =
     \\  page.extract({...})`, never `await page.extract`. The file runs as an async script, so top-level `await` is
