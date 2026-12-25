@@ -287,6 +287,10 @@ line_steps: if (lp.IS_TEST) usize else void = if (lp.IS_TEST) 0 else {},
 height_depth: u16 = 0,
 height_cut: bool = false,
 
+// Whether an element read so far has a percentage min-height or max-height
+// (see heightLimitPercents): most pages have none
+has_percent_height_limit: bool = false,
+
 // The sheet that emitted the highest document order. A rule appended to it,
 // or to a later sheet, stays last in cascade order.
 last_rule_sheet: ?*CSSStyleSheet = null,
@@ -4984,7 +4988,7 @@ pub fn declaredSize(self: *StyleManager, el: *Element, comptime axis: Element.Ax
     if (length.unit == .auto and ratio.isNone() == false) {
         const geometry = self.geometryProps(el);
         const height = @max(0, geometry.height.resolve(self, el) orelse return null);
-        if (geometry.border_box == false or geometry.aspect_ratio_auto == false) {
+        if (geometry.aspect_ratio_auto == false or self.borderBox(el) == false) {
             // Both sizes are of the box the ratio is
             return ratio.widthOf(height);
         }
@@ -5012,8 +5016,23 @@ pub fn aspectRatio(self: *StyleManager, el: *Element) ?UsedAspectRatio {
     if (ratio.isNone()) {
         return null;
     }
-    const border_box, const auto = self.geometry.ownPair(self.arena.allocator(), el, "border_box", "aspect_ratio_auto", self.frame);
-    return .{ .ratio = ratio, .border_box = border_box and auto == false };
+    const auto = self.geometry.ownProp(self.arena.allocator(), el, "aspect_ratio_auto", self.frame);
+    return .{ .ratio = ratio, .border_box = auto == false and self.borderBox(el) };
+}
+
+// Whether el's sizes are its border box's. An inherited box-sizing is found
+// on each read, not kept in el's entry: a write to an ancestor drops that
+// one's entry only. A loop: scripts nest boxes deeper than the stack.
+// Out of line: boxEdges is hot, and only calls it for `inherit`.
+noinline fn borderBox(self: *StyleManager, el: *Element) bool {
+    var current = el;
+    while (true) {
+        const box_sizing = self.geometry.ownProp(self.arena.allocator(), current, "box_sizing", self.frame);
+        if (box_sizing != .inherit) {
+            return box_sizing == .border_box;
+        }
+        current = current.asNode().flatTreeParentElement(self.frame) orelse return false;
+    }
 }
 
 /// Whether a replaced element's undeclared size on `axis` is its natural
@@ -5241,7 +5260,7 @@ pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) 
         // box-sizing only matters to a box with padding
         return .{};
     }
-    var edges: BoxEdges = .{ .border_box = geometry.border_box };
+    var edges: BoxEdges = .{ .border_box = if (geometry.box_sizing == .inherit) self.borderBox(el) else geometry.box_sizing == .border_box };
     for ([_]Length{ start, end }) |length| {
         if (length.percentage()) |percent| {
             // A negative padding is invalid, a calc() below 0 is 0: the
@@ -6262,7 +6281,8 @@ pub fn widthLimits(self: *StyleManager, el: *Element) struct { min: ?BoxLength, 
     return .{ .min = self.widthLimit(el, min), .max = self.widthLimit(el, max) };
 }
 
-/// min-height and max-height in px. Null if there's no limit (aka auto).
+/// min-height and max-height in px. Null if there's no limit (aka auto), and
+/// for a percentage: see heightLimitPercents.
 pub fn heightLimits(self: *StyleManager, el: *Element) struct { min: ?f64, max: ?f64 } {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{ .min = null, .max = null };
@@ -6272,6 +6292,15 @@ pub fn heightLimits(self: *StyleManager, el: *Element) struct { min: ?f64, max: 
 
 fn heightLimit(self: *StyleManager, el: *Element, length: Length) ?f64 {
     return @max(0, length.resolve(self, el) orelse return null);
+}
+
+/// min-height and max-height, where they're a percentage of the containing
+/// block's height. None is while has_percent_height_limit is false.
+pub fn heightLimitPercents(self: *StyleManager, el: *Element) struct { min: ?Percent, max: ?Percent } {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ .min = null, .max = null };
+    const min, const max = self.geometry.ownPair(self.arena.allocator(), el, "min_height", "max_height", self.frame);
+    return .{ .min = min.percentage(), .max = max.percentage() };
 }
 
 fn widthLimit(self: *StyleManager, el: *Element, length: Length) ?BoxLength {
@@ -9324,7 +9353,7 @@ const Geometry = struct {
         overscroll_x_contains: ?bool = null,
         overscroll_y_contains: ?bool = null,
         z_index: ?ZIndex = null,
-        border_box: ?bool = null,
+        box_sizing: ?BoxSizing = null,
         width: ?Length = null,
         height: ?Length = null,
         min_width: ?Length = null,
@@ -9497,7 +9526,13 @@ const Geometry = struct {
                     self.padding_left = Length.parseEdge(value);
                 },
                 .@"box-sizing" => {
-                    self.border_box = std.ascii.eqlIgnoreCase(value, "border-box");
+                    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+                    self.box_sizing = if (std.ascii.eqlIgnoreCase(trimmed, "border-box"))
+                        .border_box
+                    else if (std.ascii.eqlIgnoreCase(trimmed, "inherit"))
+                        .inherit
+                    else
+                        .content_box;
                 },
                 .@"aspect-ratio" => {
                     const parsed = AspectRatio.parse(value) orelse return;
@@ -9701,6 +9736,9 @@ const Geometry = struct {
     // attributes: author-level hints. Any declaration beats both, `height:
     // auto` included.
     pub fn finish(p: *Computed, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
+        if (p.min_height.percentage() != null or p.max_height.percentage() != null) {
+            frame._style_manager.has_percent_height_limit = true;
+        }
         if (uaEdges(el, frame)) |ua| {
             inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| {
                 if (priorities.get(@field(Field, "margin_" ++ side)) == 0) {
@@ -9813,7 +9851,10 @@ const Geometry = struct {
         return .{ .value = value, .unit = if (percent) .percent else .px };
     }
 
-    const Computed = packed struct(u760) {
+    // One field, not two bools: every matching rule pays for each field
+    const BoxSizing = enum(u2) { content_box, border_box, inherit };
+
+    const Computed = packed struct(u761) {
         overflow_x_scrolls: bool = false,
         overflow_x_clips: bool = false,
         overflow_y_clips: bool = false,
@@ -9827,8 +9868,8 @@ const Geometry = struct {
         overscroll_x_contains: bool = false,
         overscroll_y_contains: bool = false,
         z_index: ZIndex = .auto,
-        // box-sizing: width and height are the border box's
-        border_box: bool = false,
+        // Which box width and height are of (see StyleManager.borderBox)
+        box_sizing: BoxSizing = .content_box,
         width: Length = .{},
         height: Length = .{},
         // auto, none and the intrinsic keywords don't limit
@@ -9881,11 +9922,11 @@ const Geometry = struct {
         const names = @typeInfo(Computed).@"struct".field_names;
         const types = @typeInfo(Computed).@"struct".field_types;
         const length_count = std.mem.count(type, types, &.{Length});
-        const Flags = u16;
+        const Flags = u32;
 
         comptime {
             std.debug.assert(@bitSizeOf(Length.Unit) == 4);
-            std.debug.assert(names.len - length_count - 2 <= @bitSizeOf(Flags));
+            std.debug.assert(names.len - length_count - 1 <= @bitSizeOf(Flags));
         }
 
         fn pack(computed: Computed) Stored {
@@ -9898,6 +9939,9 @@ const Geometry = struct {
                     stored.values[length] = value.value;
                     stored.units[length / 2] |= @as(u8, @backingInt(value.unit)) << (length % 2 * 4);
                     length += 1;
+                } else if (T == BoxSizing) {
+                    stored.flags |= @as(Flags, @backingInt(value)) << flag;
+                    flag += 2;
                 } else if (T != ZIndex and T != Ratio) {
                     stored.flags |= @as(Flags, @intFromBool(value)) << flag;
                     flag += 1;
@@ -9915,6 +9959,9 @@ const Geometry = struct {
                     const unit: std.meta.Tag(Length.Unit) = @truncate(self.units[length / 2] >> (length % 2 * 4));
                     @field(computed, name) = .{ .value = self.values[length], .unit = @fromBackingInt(unit) };
                     length += 1;
+                } else if (T == BoxSizing) {
+                    @field(computed, name) = @fromBackingInt(@as(u2, @truncate(self.flags >> flag)));
+                    flag += 2;
                 } else if (T != ZIndex and T != Ratio) {
                     @field(computed, name) = (self.flags >> flag) & 1 == 1;
                     flag += 1;
@@ -10784,8 +10831,30 @@ const Var = struct {
     const Out = struct {
         buf: *Buffer,
         len: usize = 0,
+        // For a property the cascade parses: a var() is a token of its own,
+        // a space keeps it from its neighbours (var(--w)solid). Off for a
+        // custom property's own value, which keeps its tokens as written.
+        separate: bool = true,
+        // In a custom property's value: a var() ended in an ident. What
+        // comes next gets an empty comment before it if it would run into
+        // it, as Chrome serializes them (foo/**/bar): known only once
+        // something's written, a var() after it may be empty.
+        pending_comment: bool = false,
+
+        fn last(self: *const Out) ?u8 {
+            return if (self.len == 0) null else self.buf[self.len - 1];
+        }
 
         fn append(self: *Out, text: []const u8) bool {
+            if (text.len == 0) {
+                return true;
+            }
+            if (self.pending_comment) {
+                self.pending_comment = false;
+                if (glues(text) and self.append("/**/") == false) {
+                    return false;
+                }
+            }
             if (text.len > self.buf.len - self.len) {
                 return false;
             }
@@ -10793,7 +10862,42 @@ const Var = struct {
             self.len += text.len;
             return true;
         }
+
+        // What an ident before it would run into: an ident or a number, a
+        // %, a function's arguments
+        fn glues(text: []const u8) bool {
+            return switch (text[0]) {
+                '%', '(' => true,
+                '.' => text.len > 1 and std.ascii.isDigit(text[1]),
+                else => isIdent(text[0]),
+            };
+        }
     };
+
+    // What starts a token a var() before it would run into: an ident, a
+    // number or a hash, a %, a function's arguments, a string, an escape.
+    // A - or + only when it isn't an operator: calc(var(--a)- 20px), with
+    // no space before the -, stays invalid.
+    fn startsToken(rest: []const u8) bool {
+        const c = rest[0];
+        return switch (c) {
+            '-', '+' => rest.len > 1 and std.ascii.isWhitespace(rest[1]) == false,
+            '_', '#', '.', '%', '(', '"', '\'', '\\' => true,
+            else => std.ascii.isAlphanumeric(c) or c >= 0x80,
+        };
+    }
+
+    // What ends a token a var() after it would run into
+    fn endsToken(c: u8) bool {
+        return switch (c) {
+            ')', '%', '"', '\'', ']' => true,
+            else => false,
+        };
+    }
+
+    fn isIdent(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
+    }
 
     /// The element a block is cascaded for.
     const Resolver = struct {
@@ -11565,7 +11669,7 @@ pub fn customPropertyValue(self: *StyleManager, allocator: Allocator, el: *Eleme
             return winner.value;
         }
         var buf: Var.Buffer = undefined;
-        var out: Var.Out = .{ .buf = &buf };
+        var out: Var.Out = .{ .buf = &buf, .separate = false };
         if (self.expandVars(elem, .empty, winner.value, &out, 0) == false) {
             return null;
         }
@@ -11589,15 +11693,34 @@ fn expandVars(self: *StyleManager, el: *Element, reach: Memos, value: []const u8
         if (out.append(rest[0..start]) == false) {
             return false;
         }
+        // Minified, glued to what's before: rgb(1,2,3)var(--w), 10%var(--g)
+        if (out.separate and start > 0 and Var.endsToken(rest[start - 1])) {
+            if (out.append(" ") == false) {
+                return false;
+            }
+        }
         const mark = out.len;
+        const pending = out.pending_comment;
         if (self.expandVar(el, reach, name, out, depth) == false) {
             out.len = mark;
+            out.pending_comment = pending;
             const fallback = args[(comma orelse return false) + 1 ..];
             if (self.expandVars(el, reach, std.mem.trim(u8, fallback, &std.ascii.whitespace), out, depth) == false) {
                 return false;
             }
         }
         rest = rest[end + 1 ..];
+        // A var() ends a token: var(--w)solid is a width, then solid. In a
+        // custom property's value, see Out.pending_comment.
+        if (out.separate == false) {
+            if (out.last()) |c| {
+                if (Var.isIdent(c)) out.pending_comment = true;
+            }
+        } else if (rest.len > 0 and Var.startsToken(rest)) {
+            if (out.append(" ") == false) {
+                return false;
+            }
+        }
     }
     return out.append(rest);
 }
@@ -12359,6 +12482,17 @@ test "StyleManager: Var: expansion" {
         // another function's name
         .{ "foovar(--a)", "foovar(--a)" },
         .{ "min(var(--a), 1px)", "min(2px, 1px)" },
+        // a var() is a token of its own, glued or not
+        .{ "var(--a)solid", "2px solid" },
+        .{ "var(--a)-5px", "2px -5px" },
+        .{ "var(--a)+5px", "2px +5px" },
+        .{ "var(--a)%", "2px %" },
+        .{ "var(--a)\"Arial\"", "2px \"Arial\"" },
+        .{ "rgb(1,2,3)var(--a) solid", "rgb(1,2,3) 2px solid" },
+        .{ "10%var(--a)", "10% 2px" },
+        // an operator stays where it is: no whitespace before the -, invalid
+        .{ "calc(var(--a)- 1px)", "calc(2px- 1px)" },
+        .{ "calc(var(--a) - 1px)", "calc(2px - 1px)" },
     };
     const resolver: Var.Resolver = .{ .style_manager = sm, .el = p };
     for (cases) |case| {
@@ -14934,7 +15068,7 @@ test "StyleManager: records: a group allocates the chunks it reaches" {
 }
 
 test "StyleManager: records: geometry packs its lengths' units with the flags" {
-    try testing.expectEqual(100, @sizeOf(Records(Geometry.Stored).Entry));
+    try testing.expectEqual(104, @sizeOf(Records(Geometry.Stored).Entry));
 
     // Each field apart from its neighbours
     const names = Geometry.Stored.names;
@@ -14947,6 +15081,8 @@ test "StyleManager: records: geometry packs its lengths' units with the flags" {
             @field(computed, name) = .of(-@as(i64, n));
         } else if (T == Ratio) {
             @field(computed, name) = .{ .width = @floatFromInt(n + 1), .height = 3 };
+        } else if (T == Geometry.BoxSizing) {
+            @field(computed, name) = .inherit;
         } else {
             @field(computed, name) = true;
         }
@@ -14963,6 +15099,8 @@ test "StyleManager: records: geometry packs its lengths' units with the flags" {
             @field(computed, name) = .of(n);
         } else if (T == Ratio) {
             @field(computed, name) = .{ .width = @as(f32, @floatFromInt(n)) / 7, .height = 2 };
+        } else if (T == Geometry.BoxSizing) {
+            @field(computed, name) = .border_box;
         } else {
             @field(computed, name) = n % 2 == 0;
         }

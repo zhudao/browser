@@ -487,7 +487,7 @@ fn endsAtContent(self: *Element, owner: *Frame) bool {
     if (style_manager.layout_memo.heightIsFixed(self) or style_manager.aspectRatio(self) != null) {
         return false;
     }
-    const limits = style_manager.heightLimits(self);
+    const limits = heightLimits(self, owner);
     if (limits.min orelse 0 == 0 and limits.max == null) {
         return true;
     }
@@ -2192,10 +2192,19 @@ pub const Anchor = struct {
         else
             containingSize(base, axis, owner) - resolveInset(end.?, base, axis, owner) - boxSize(el, axis, owner);
         if (axis == .vertical) {
-            // Its margin box is what the inset places. An auto margin is 0:
-            // it doesn't centre between both insets.
+            // Its margin box is what the inset places
             const top, const bottom = blockMargins(el, owner);
-            offset += if (start == null) -bottom else top;
+            if (start == null) {
+                offset -= bottom;
+            } else if (end != null and style_manager.margin(el, .top) == .auto) {
+                // Pinned on both sides: an auto margin takes what its height
+                // leaves between them, below 0 when it's taller (unlike the
+                // horizontal axis, CSS 2 §10.6.4)
+                const free = containingSize(base, axis, owner) - offset - resolveInset(end.?, base, axis, owner) - boxSize(el, axis, owner);
+                offset += if (style_manager.margin(el, .bottom) == .auto) free / 2 else free - bottom;
+            } else {
+                offset += top;
+            }
         } else {
             // Its margin box is what the inset places
             if (start == null) {
@@ -2976,6 +2985,13 @@ fn naturalHeight(self: *Element, cached: LayoutMemo.CachedHeights, flex: StyleMa
         // Measured from heights that were cut: not one to keep
         return own.height;
     }
+    if (style_manager.has_percent_height_limit and own.source != .insets and limitFollowsContent(self, owner)) {
+        // Not cached, like a height from its insets
+        if (own.source == .content) {
+            style_manager.layout_memo.setCacheLayout(self, .content_height, own.source.content);
+        }
+        return own.height;
+    }
     switch (own.source) {
         .fixed => style_manager.layout_memo.setCacheBoxHeight(self, own.height, true),
         // Not cached: it follows its containing block's height, which no
@@ -3010,7 +3026,9 @@ fn ownHeight(self: *Element, flex: StyleManager.FlexHeight, cached_content: ?f64
             return basisHeight(self, edges.outer(basis.px), edges, cached_content, owner);
         }
     }
-    if (own.explicit) {
+    // A replaced box's can be its natural size (an iframe's 150, a video's),
+    // which a percentage below overrides
+    if (own.explicit and self.getTag().isReplacedOrControl() == false) {
         return .{ .height = clampHeight(self, edges.outer(own.value), edges, owner), .source = .fixed };
     }
     if (style_manager.heightPercent(self)) |percent| {
@@ -3024,6 +3042,9 @@ fn ownHeight(self: *Element, flex: StyleManager.FlexHeight, cached_content: ?f64
             const space = containingSize(style_manager.containingBlock(self), .vertical, owner);
             return .{ .height = clampHeight(self, edges.outer(@max(0, percent.of(space))), edges, owner), .source = .insets };
         }
+    }
+    if (own.explicit) {
+        return .{ .height = clampHeight(self, edges.outer(own.value), edges, owner), .source = .fixed };
     }
     if (insetHeight(self, edges, owner)) |height| {
         return .{ .height = height, .source = .insets };
@@ -3048,7 +3069,7 @@ fn ownHeight(self: *Element, flex: StyleManager.FlexHeight, cached_content: ?f64
 // unless it has a min-height or clips it (CSS Flexbox §4.5)
 fn basisHeight(self: *Element, basis: f64, edges: Edges, cached_content: ?f64, owner: *Frame) OwnHeight {
     const style_manager = &owner._style_manager;
-    if (style_manager.heightLimits(self).min != null or style_manager.overflowClipAxes(self).y) {
+    if (hasMinHeight(self, owner) or style_manager.overflowClipAxes(self).y) {
         return .{ .height = clampHeight(self, basis, edges, owner), .source = .fixed };
     }
     const content = cached_content orelse measureContentHeight(self, owner);
@@ -3070,7 +3091,7 @@ fn ratioHeight(self: *Element, aspect: StyleManager.UsedAspectRatio, edges: Edge
     if (self.getTag().isReplacedOrControl() or
         style_manager.sizeContainment(self) == .size or
         style_manager.isScrollContainer(self) or
-        style_manager.heightLimits(self).min != null)
+        hasMinHeight(self, owner))
     {
         return .{ .height = clampHeight(self, height, edges, owner), .source = .fixed };
     }
@@ -3269,7 +3290,7 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
                     specified = edges.outer(own.value);
                 }
             }
-            const limits = style_manager.heightLimits(el);
+            const limits = heightLimits(el, owner);
             // min-height: auto is the content's height, unless the box
             // clips its overflow (CSS Flexbox 1 §4.5)
             const min = if (limits.min) |m| edges.outer(m) else if (style_manager.overflowClipAxes(el).y) edges.padding else blk: {
@@ -3358,9 +3379,69 @@ fn insetHeight(self: *Element, edges: Edges, owner: *Frame) ?f64 {
     return clampHeight(self, @max(spanned, edges.padding), edges, owner);
 }
 
+/// min-height and max-height in px; null for none. A percentage is of the
+/// containing block's height, and none when that isn't definite, unless the
+/// box is absolutely positioned (CSS 2 §10.7).
+fn heightLimits(self: *Element, owner: *Frame) HeightLimits {
+    const style_manager = &owner._style_manager;
+    const limits = style_manager.heightLimits(self);
+    // Read first: it fills the entry that sets the flag
+    if (style_manager.has_percent_height_limit) {
+        return percentHeightLimits(self, .{ .min = limits.min, .max = limits.max }, owner);
+    }
+    return .{ .min = limits.min, .max = limits.max };
+}
+
+const HeightLimits = struct { min: ?f64, max: ?f64 };
+
+// Out of line, as limitFollowsContent: heights are hot, and few pages have one
+noinline fn percentHeightLimits(self: *Element, px: HeightLimits, owner: *Frame) HeightLimits {
+    const percents = owner._style_manager.heightLimitPercents(self);
+    return .{
+        .min = if (percents.min) |percent| percentHeightLimit(self, percent, owner) else px.min,
+        .max = if (percents.max) |percent| percentHeightLimit(self, percent, owner) else px.max,
+    };
+}
+
+fn percentHeightLimit(self: *Element, percent: StyleManager.Percent, owner: *Frame) ?f64 {
+    if (percentHeight(self, percent, owner)) |height| {
+        return height;
+    }
+    const style_manager = &owner._style_manager;
+    if (style_manager.isOutOfFlow(self) == false) {
+        return null;
+    }
+    return @max(0, percent.of(containingSize(style_manager.containingBlock(self), .vertical, owner)));
+}
+
+// Whether a min-height is declared: a percentage is one even when it doesn't
+// resolve
+fn hasMinHeight(self: *Element, owner: *Frame) bool {
+    const style_manager = &owner._style_manager;
+    if (style_manager.heightLimits(self).min != null) {
+        return true;
+    }
+    return style_manager.has_percent_height_limit and style_manager.heightLimitPercents(self).min != null;
+}
+
+// Whether a min-height or max-height is a percentage of a height that
+// follows its content (see percentHeightLimit)
+noinline fn limitFollowsContent(self: *Element, owner: *Frame) bool {
+    const style_manager = &owner._style_manager;
+    const percents = style_manager.heightLimitPercents(self);
+    if (percents.min == null and percents.max == null) {
+        return false;
+    }
+    if (style_manager.isOutOfFlow(self) == false) {
+        return false;
+    }
+    const base = style_manager.containingBlock(self) orelse return false;
+    return definiteFor(self, base, .percent, owner) == false;
+}
+
 // Like the height, the limits are of the box `box-sizing` names
 fn clampHeight(self: *Element, height: f64, edges: Edges, owner: *Frame) f64 {
-    const limits = owner._style_manager.heightLimits(self);
+    const limits = heightLimits(self, owner);
     var clamped = height;
     if (limits.max) |max| {
         // max-height clamps the height
