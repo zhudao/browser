@@ -1103,7 +1103,7 @@ fn collectCompoundAttributeNames(self: *StyleManager, compound: Selector.Compoun
                 },
                 else => {
                     if (hover.sizes) switch (pseudo) {
-                        .focus => try self.focus_sizing.addStateKey(allocator, compound, hover.enclosing),
+                        .focus, .focus_visible => try self.focus_sizing.addStateKey(allocator, compound, hover.enclosing),
                         .focus_within => try self.focus_within_sizing.addStateKey(allocator, compound, hover.enclosing),
                         else => {},
                     };
@@ -1157,9 +1157,9 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
 /// img/iframe sizes (Element.getElementAxis), SVG's font-size presentation
 /// attribute (computedFontSizeAt) and a <br>'s clear (Geometry.finish).
 const always_read = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
-    .{"class"}, .{"id"},      .{"style"}, .{"hidden"}, .{"type"},
-    .{"open"},  .{"popover"}, .{"width"}, .{"height"}, .{"font-size"},
-    .{"clear"},
+    .{"class"}, .{"id"},      .{"style"},  .{"hidden"}, .{"type"},
+    .{"open"},  .{"popover"}, .{"width"},  .{"height"}, .{"font-size"},
+    .{"clear"}, .{"hspace"},  .{"vspace"},
     .{"size"}, .{"cols"}, .{"rows"}, // all 3 are used for a control's natural size
     .{"multiple"}, // a select's: a menu list or a list box (inMenuList)
 });
@@ -1620,8 +1620,10 @@ const Keys = struct {
     }
 
     fn matches(self: *const Keys, el: *Element) bool {
-        if (self.tags.contains(el.getTag())) {
-            return true;
+        if (selectorTag(el)) |tag| {
+            if (self.tags.contains(tag)) {
+                return true;
+            }
         }
         if (self.names.count() == 0) {
             return false;
@@ -2201,7 +2203,8 @@ fn collectCompoundClassReach(self: *StyleManager, compound: Selector.Compound, r
                 },
                 // tests the host, the element this compound tests
                 .host_matching => |argument| try self.collectCompoundClassReach(argument, reach, own, rule_subject, effect),
-                .focus => self.focus_reach = if (self.focus_reach) |current| current.widest(reach) else reach,
+                // :focus-visible changes only with focus, or for the focused element
+                .focus, .focus_visible => self.focus_reach = if (self.focus_reach) |current| current.widest(reach) else reach,
                 .focus_within => self.focus_within_reach = if (self.focus_within_reach) |current| current.widest(reach) else reach,
                 else => {},
             },
@@ -6675,8 +6678,10 @@ fn Group(comptime Spec: type) type {
                 }
 
                 count(.probes);
-                if (self.tag.get(keyed.getTag())) |rules| {
-                    checkRules(&rules, p, priorities, el, has, ctx, frame);
+                if (selectorTag(keyed)) |tag| {
+                    if (self.tag.get(tag)) |rules| {
+                        checkRules(&rules, p, priorities, el, has, ctx, frame);
+                    }
                 }
             }
         };
@@ -7577,17 +7582,7 @@ const AncestorFilter = struct {
     // el's own tokens, as a filter of its descendants sees them
     fn own(self: *const AncestorFilter, el: *Element) Bits {
         var b: Bits = 0;
-        const tag = el.getTag();
-        if (tag == .unknown) {
-            // A tag selector matches it by name (matchesPart)
-            var buf: [32]u8 = undefined;
-            const name = el.getLocalName();
-            if (name.len <= buf.len) {
-                if (std.meta.stringToEnum(Tag, std.ascii.lowerString(&buf, name))) |named| {
-                    b |= self.add(tagHash(named));
-                }
-            }
-        } else {
+        if (selectorTag(el)) |tag| {
             b |= self.add(tagHash(tag));
         }
         if (el.getAttributeInterned("id")) |id| {
@@ -7720,6 +7715,22 @@ const AncestorFilter = struct {
         }
     }
 };
+
+/// The tag a tag selector matches el by. An element without a dedicated Tag
+/// (another namespace's dir or li, an XML item) matches by its name
+/// (matchesPart), so it's filed under the tag of that name.
+pub fn selectorTag(el: *Element) ?Tag {
+    const tag = el.getTag();
+    if (tag != .unknown) {
+        return tag;
+    }
+    var buf: [32]u8 = undefined;
+    const name = el.getLocalName();
+    if (name.len > buf.len) {
+        return null;
+    }
+    return std.meta.stringToEnum(Tag, std.ascii.lowerString(&buf, name));
+}
 
 /// A tag, id or class as one of 64 bits: an element's set holds every bit a
 /// compound's tags, ids and classes need, or the compound can't match it.
@@ -9388,8 +9399,35 @@ pub fn uaEdges(el: *Element, frame: *const Frame) ?UaEdges {
         .legend => .{ .padding = .{ .{}, .{ .value = 2, .unit = .px }, .{}, .{ .value = 2, .unit = .px } } },
         // Quirks mode only (HTML Rendering §15.3.3 "Flow content")
         .form => if (el.asNode().getDocument(frame).isQuirksMode()) .{ .margin = .{ zero, zero, em, zero } } else null,
+        // Any input, as in Chrome, not only an image button
+        .img, .embed, .object, .marquee, .input => spaceEdges(el),
         else => null,
     };
+}
+
+/// A width or height attribute's value as the property's, for an element
+/// that maps it (Geometry.finish applies it the same way).
+pub fn dimensionAttribute(el: *Element, comptime axis: Element.Axis) ?Length {
+    const hints = Geometry.dimensionHintsOf(el) orelse return null;
+    return Geometry.dimensionHint(el, hints, axis);
+}
+
+fn isImageInput(el: *Element) bool {
+    const input = el.is(Element.Html.Input) orelse return false;
+    return input._input_type == .image;
+}
+
+// hspace and vspace map to the margins (HTML Rendering §15.4.3, §15.5.15)
+fn spaceEdges(el: *Element) ?UaEdges {
+    const h = Geometry.attributeDimension(el, comptime .wrap("hspace"), true);
+    const v = Geometry.attributeDimension(el, comptime .wrap("vspace"), true);
+    if (h == null and v == null) {
+        return null;
+    }
+    const zero: Length = .{ .unit = .px };
+    const x = h orelse zero;
+    const y = v orelse zero;
+    return .{ .margin = .{ y, x, y, x } };
 }
 
 fn blockMargin(px: f32) UaEdges {
@@ -9841,16 +9879,16 @@ const Geometry = struct {
                 }
             }
         }
+        if (dimensionHintsOf(el)) |hints| {
+            if (priorities.get(.width) == 0) {
+                if (dimensionHint(el, hints, .width)) |length| p.width = length;
+            }
+            if (priorities.get(.height) == 0) {
+                if (dimensionHint(el, hints, .height)) |length| p.height = length;
+            }
+        }
         switch (el.getTag()) {
-            // HTML Rendering §15.3.10 "Tables": td and th ignore a zero
-            // height, table and tr don't
-            .table => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true }),
-            .tr => dimensionHints(p, el, priorities, .{ .width = false, .zero_height = true }),
-            .td, .th => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = false }),
-            // §15.4.3 "Attributes for embedded content and images"
-            .iframe => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true }),
             .img, .video => {
-                dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true });
                 // A loaded image's natural ratio, which `auto` prefers to a
                 // declared one, and to the attributes' (CSS Sizing 4 §5.1)
                 if (p.aspect_ratio_auto) {
@@ -9893,22 +9931,37 @@ const Geometry = struct {
 
     const Field = std.meta.FieldEnum(Declared);
 
+    // Which of its width and height attributes an element maps to the
+    // properties, and whether a zero counts (HTML Rendering §15.3.10
+    // "Tables", §15.4.3 "Attributes for embedded content and images").
     const DimensionHints = struct {
-        width: bool,
-        zero_height: bool,
+        width: bool = true,
+        height: bool = true,
+        zero_width: bool = true,
+        zero_height: bool = true,
     };
 
-    fn dimensionHints(p: *Computed, el: *Element, priorities: *const Priorities(Declared), comptime hints: DimensionHints) void {
-        if (hints.width and priorities.get(.width) == 0) {
-            if (attributeDimension(el, comptime .wrap("width"), false)) |length| {
-                p.width = length;
-            }
+    fn dimensionHintsOf(el: *Element) ?DimensionHints {
+        if (el._type != .html) {
+            return null;
         }
-        if (priorities.get(.height) == 0) {
-            if (attributeDimension(el, comptime .wrap("height"), hints.zero_height)) |length| {
-                p.height = length;
-            }
-        }
+        return switch (el.getTag()) {
+            // td and th ignore a zero, table a zero width
+            .table => .{ .zero_width = false },
+            .tr => .{ .width = false },
+            .td, .th => .{ .zero_width = false, .zero_height = false },
+            .hr => .{ .height = false },
+            .iframe, .img, .video, .embed, .object, .marquee, .col => .{},
+            .input => if (isImageInput(el)) .{} else null,
+            else => null,
+        };
+    }
+
+    fn dimensionHint(el: *Element, hints: DimensionHints, comptime axis: Element.Axis) ?Length {
+        return switch (axis) {
+            .width => if (hints.width) attributeDimension(el, comptime .wrap("width"), hints.zero_width) else null,
+            .height => if (hints.height) attributeDimension(el, comptime .wrap("height"), hints.zero_height) else null,
+        };
     }
 
     fn attributeDimension(el: *Element, name: String, allow_zero: bool) ?Length {
@@ -13469,7 +13522,7 @@ test "StyleManager: a selector no element can match isn't tracked" {
     try style_el.asNode().setTextContent(
         \\.menu:active .item { display: none }
         \\[data-open]:active > .item { display: none }
-        \\:is(.menu:active, .menu:focus-visible) ~ p { display: none }
+        \\:is(.menu:active, .menu:visited) ~ p { display: none }
         \\.live:not(:active) .y { display: none }
     , frame);
     _ = try body.appendChild(style_el.asNode(), frame);
