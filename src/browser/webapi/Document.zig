@@ -667,7 +667,7 @@ pub fn animationsIn(self: *const Document, root: *const Node, subtree: bool, fra
 
     var result: std.ArrayList(*Animation) = .empty;
     for (self._animations.items) |animation| {
-        switch (animation._playState) {
+        switch (animation._play_state) {
             .running, .paused => {},
             .idle, .finished => continue,
         }
@@ -1109,12 +1109,13 @@ fn viewportPoint(x: f64, y: f64, frame: *Frame) ?ViewportPoint {
 // The spec's retarget: climbs out of shadow trees until `element` is in a tree
 // that `scope` is in or inside of. A hit in a shadow tree nested in `scope`'s
 // reports its host in `scope`'s tree; a hit outside it is returned as is.
-fn retarget(element: *Element, scope: *Node) *Element {
+// A null scope climbs out of every shadow tree.
+pub fn retarget(element: *Element, scope: ?*Node) *Element {
     var current = element;
     while (current.asNode().containingShadowRoot()) |shadow| {
-        if (shadow.asNode().isHostIncludingInclusiveAncestorOf(scope)) {
+        if (scope) |s| if (shadow.asNode().isHostIncludingInclusiveAncestorOf(s)) {
             break;
-        }
+        };
         current = shadow._host;
     }
     return current;
@@ -1803,13 +1804,11 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
     const html = blk: {
         var joined: std.ArrayList(u8) = .empty;
         for (text) |str| {
-            // Scratch buffer, consumed synchronously below. Keep it on the
-            // active (calling) frame's call_arena: a script run by the parse
-            // could reset the document frame's call_arena underfoot.
-            try joined.appendSlice(call_frame.call_arena, str);
+            // Not local_arena: the parse can run scripts.
+            try joined.appendSlice(frame.call_arena, str);
         }
         if (append_newline) {
-            try joined.append(call_frame.call_arena, '\n');
+            try joined.append(frame.call_arena, '\n');
         }
         break :blk joined.items;
     };
