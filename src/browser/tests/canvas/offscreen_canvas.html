@@ -136,3 +136,39 @@
   testing.expectEqual(true, ctx.createLinearGradient(0, 0, 1, 1) instanceof CanvasGradient);
 }
 </script>
+
+<script id="OffscreenCanvasRenderingContext2D#getTransform">
+{
+  const ctx = new OffscreenCanvas(32, 32).getContext("2d");
+  const matrix = ctx.getTransform();
+  testing.expectTrue(matrix instanceof DOMMatrix);
+  testing.expectTrue(matrix.is2D);
+  testing.expectTrue(matrix.isIdentity);
+  testing.expectEqual(matrix.a, 1);
+  testing.expectEqual(matrix.b, 0);
+  testing.expectEqual(matrix.c, 0);
+  testing.expectEqual(matrix.d, 1);
+  testing.expectEqual(matrix.e, 0);
+  testing.expectEqual(matrix.f, 0);
+
+  matrix.a = 3;
+  const next = ctx.getTransform();
+  testing.expectTrue(matrix !== next);
+  testing.expectTrue(next.isIdentity);
+  testing.expectEqual(next.a, 1);
+}
+</script>
+
+<script id="OffscreenCanvasRenderingContext2D#getTransform tracks transforms">
+{
+  const canvas = new OffscreenCanvas(32, 32);
+  const ctx = canvas.getContext("2d");
+  for (const dimension of ["width", "height"]) {
+    ctx.scale(2, 3);
+    testing.expectEqual("matrix(2, 0, 0, 3, 0, 0)", ctx.getTransform().toString());
+    // Setting a dimension resets the context, even to the same value.
+    canvas[dimension] = 32;
+    testing.expectEqual(true, ctx.getTransform().isIdentity);
+  }
+}
+</script>

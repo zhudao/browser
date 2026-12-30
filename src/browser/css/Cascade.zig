@@ -475,6 +475,11 @@ const Wanted = struct {
                 len += 1;
                 bits |= idBit(shorthand);
             }
+            if (properties.resetByAll(named)) {
+                ids[len] = .all;
+                len += 1;
+                bits |= idBit(.all);
+            }
         }
         if (alias == null) {
             alias_at = len;
@@ -785,6 +790,10 @@ test "Cascade: getComputedStyle reads the sheets" {
         // a sheet with a url, for the url()s in its rules
         .load_resources = .{ .worker = true, .iframe = true, .stylesheet = true },
     });
+}
+
+test "Cascade: list-style-type from the UA sheet, the type attribute and the list-style shorthand" {
+    try testing.htmlRunner("css/list_style.html", .{});
 }
 
 test "Cascade: a quirks mode document's unitless lengths" {

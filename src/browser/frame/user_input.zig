@@ -782,8 +782,8 @@ pub fn mouseHitTest(frame: *Frame, x: f64, y: f64) !MouseHit {
         if (window._closed) break;
         const child = window._frame.get() orelse break;
         const rect = target.boundingClientRectValues(hit.frame);
-        const child_x = hit.x - rect.x - target.getClientLeft();
-        const child_y = hit.y - rect.y - target.getClientTop();
+        const child_x = hit.x - rect.x - target.getClientLeft(hit.frame);
+        const child_y = hit.y - rect.y - target.getClientTop(hit.frame);
         const width = target.getClientWidth(hit.frame);
         const height = target.getClientHeight(hit.frame);
         // The iframe's client box is the child viewport. A point in its border
@@ -823,7 +823,7 @@ fn inBox(x: f64, y: f64, width: f64, height: f64) bool {
 const Point = struct { x: f64, y: f64 };
 
 /// Where `frame`'s viewport sits in the top-level viewport. The faux layout
-/// has no transform scaling and client borders are zero; this uses the same
+/// has no transform scaling; this uses the same
 /// rects as hit testing, including each parent's scroll.
 fn viewportOrigin(frame: *Frame) Point {
     var point: Point = .{ .x = 0, .y = 0 };
@@ -831,8 +831,8 @@ fn viewportOrigin(frame: *Frame) Point {
     while (current.parent) |parent| {
         const element = (current.iframe orelse break).asElement();
         const rect = element.boundingClientRectValues(parent);
-        point.x += rect.x + element.getClientLeft();
-        point.y += rect.y + element.getClientTop();
+        point.x += rect.x + element.getClientLeft(parent);
+        point.y += rect.y + element.getClientTop(parent);
         current = parent;
     }
     return point;
@@ -1776,7 +1776,8 @@ pub fn findClickActivationTarget(target: *Node, event: *Event) ?*Node {
 
 // Runs a javascript: URL's script, `source` being the URL without its scheme.
 // It is percent-decoded first, as the "evaluate a javascript: URL" steps do.
-pub fn runJavascriptUrl(frame: *Frame, source: []const u8) !void {
+// The task checks the origins: `frame` can get another document before it runs.
+pub fn runJavascriptUrl(initiator: *const Frame, frame: *Frame, source: []const u8) !void {
     const arena = try frame.getArena("javascript-url");
     errdefer arena.release();
 
@@ -1785,6 +1786,7 @@ pub fn runJavascriptUrl(frame: *Frame, source: []const u8) !void {
         .frame = frame,
         .arena = arena,
         .source = std.Uri.percentDecodeInPlace(try arena.dupe(u8, source)),
+        .initiator_origin = try arena.dupe(u8, initiator.js.origin.key),
     };
     try frame.js.scheduler.add(task, JavascriptUrlTask.run, 0, .{
         .name = "javascript-url",
@@ -1796,11 +1798,19 @@ const JavascriptUrlTask = struct {
     frame: *Frame,
     arena: *lp.Arena,
     source: []const u8,
+    // The key of the initiator's js.Origin when it navigated. An opaque origin
+    // has a unique one.
+    initiator_origin: []const u8,
 
     fn run(ptr: *anyopaque) !?u32 {
         const self: *JavascriptUrlTask = @ptrCast(@alignCast(ptr));
         const frame = self.frame;
         defer self.deinit();
+
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
+        if (std.mem.eql(u8, self.initiator_origin, frame.js.origin.key) == false) {
+            return null;
+        }
 
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
@@ -5505,6 +5515,32 @@ test "user_input: mouse hit testing descends nested iframe viewports" {
     , null)).isTrue());
 }
 
+test "user_input: an iframe's border is its own, and offsets what's inside" {
+    const page = try testing.pageTest("input_mouse_frames.html", .{});
+    defer page.close();
+    const main = page.frame().?;
+    const child = main.child_frames.items[0];
+    const iframe = child.iframe.?.asElement();
+    try iframe.setAttributeSafe(comptime .wrap("style"), .wrap("width: 300px; height: 300px; border: 6px solid"), main);
+    const middle = child.document.getElementById("middle").?;
+    const rect = iframe.boundingClientRectValues(main);
+    const inner = middle.boundingClientRectValues(child);
+
+    const on_border = try mouseHitTest(main, rect.x + 5, rect.y + 5);
+    try testing.expect(on_border.frame == main);
+    try testing.expect(on_border.target == iframe);
+
+    const inside = try mouseHitTest(main, rect.x + 6 + inner.x + 1, rect.y + 6 + inner.y + 1);
+    try testing.expect(inside.frame == child);
+    try testing.expect(inside.target == middle);
+    try testing.expectEqual(inner.x + 1, inside.x);
+    try testing.expectEqual(inner.y + 1, inside.y);
+
+    const point = pointInFrame(child, main, inner.x, inner.y);
+    try testing.expectEqual(rect.x + 6 + inner.x, point.x);
+    try testing.expectEqual(rect.y + 6 + inner.y, point.y);
+}
+
 test "user_input: mouse release in another document does not click" {
     const page = try testing.pageTest("input_mouse_frames.html", .{});
     defer page.close();
@@ -6583,7 +6619,7 @@ test "user_input: element click inside an iframe reports the point in each docum
     try testing.expect((try main_ls.local.compileAndRun(try std.fmt.allocPrint(
         frame.local_arena,
         "events.length === 2 && events.every(e => e.trusted && e.tag === 'IFRAME' && e.x === {d} && e.y === {d})",
-        .{ child_rect.x + iframe.getClientLeft() + rect.x + rect.width / 2, child_rect.y + iframe.getClientTop() + rect.y + rect.height / 2 },
+        .{ child_rect.x + iframe.getClientLeft(frame) + rect.x + rect.width / 2, child_rect.y + iframe.getClientTop(frame) + rect.y + rect.height / 2 },
     ), null)).isTrue());
 }
 
