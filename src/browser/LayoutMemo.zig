@@ -98,7 +98,9 @@ pub const Entry = struct {
         // layout.escapingChild), until a change under it
         top_margin: Escape = .unknown,
         bottom_margin: Escape = .unknown,
-        _: u1 = 0,
+        // A flex column's item sized from its content's height, even with a
+        // declared one: its automatic minimum (see setCacheItemHeight)
+        sized_by_content: bool = false,
     };
 
     const Heights = packed struct(u8) {
@@ -253,6 +255,18 @@ pub fn forgetLast(self: *LayoutMemo) void {
     self.bottom_margin = null;
     self.shift_memo = null;
     self.reach_memo = null;
+}
+
+/// Drops el's entry, and with it the offsets of its children
+pub fn remove(self: *LayoutMemo, el: *Element) void {
+    _ = self.map.remove(el);
+    if (self.flow_resume) |saved| {
+        // Its state came from children that can be placed anew, at the same
+        // positions
+        if (saved.state.parent == el) {
+            self.flow_resume = null;
+        }
+    }
 }
 
 // Whether it holds entries the next read keeps
@@ -522,8 +536,15 @@ pub fn setCacheItemHeight(self: *LayoutMemo, el: *Element, height: f64, content:
     if (content and entry.heights.read) {
         self.dropReaders(el);
     }
+    if (self.styleManager().visibilityProps(el).display == .flex) {
+        // Its own items found it not definite without marking it (see
+        // layout.definiteFor), whether or not this column read its content
+        entry.drop(.content_height);
+        self.itemsRedefined(el);
+    }
     entry.put(.box_height, height);
     entry.heights.fixed = content == false;
+    entry.marks.sized_by_content = content;
     entry.heights.definite = .yes;
 }
 
@@ -842,7 +863,7 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
         // html and body take the document's height, so they never stop it,
         // nor does a display: contents parent: its children are its box
         // parent's (see layout.throughBox)
-        if (parent.isRootContainer() == false and sm.generatesBox(parent) and (entry.fixedHeight() or (parent.getElementAxis(sm.frame, .height).explicit and sm.hasSizedBasis(parent) == false))) {
+        if (parent.isRootContainer() == false and sm.generatesBox(parent) and (entry.fixedHeight() or (entry.marks.sized_by_content == false and parent.getElementAxis(sm.frame, .height).explicit and sm.hasSizedBasis(parent) == false))) {
             return;
         }
         self.boxHeightChanged(parent, entry);
@@ -868,6 +889,7 @@ fn itemsRedefined(self: *LayoutMemo, container: *Element) void {
     }
     self.forgetOffsetsFrom(container, 0, container.asNode().flatFirstChild(sm.frame), null);
     var children: TreeWalker.FlatChildren = .init(container.asNode(), .{ .frame = sm.frame });
+    const in_row = sm.visibilityProps(container).flex_column == false;
     while (children.next()) |node| {
         const el = node.is(Element) orelse continue;
         const item = self.map.getPtr(el) orelse continue;
@@ -875,6 +897,12 @@ fn itemsRedefined(self: *LayoutMemo, container: *Element) void {
         item.heights.definite = .unknown;
         if (item.heights.read) {
             self.dropReaders(el);
+        }
+        if (in_row and sm.visibilityProps(el).display == .flex) {
+            // The row can give it a height (layout.stretchedHeight). A column
+            // sizes its items, which redefines theirs: setCacheItemHeight.
+            item.drop(.content_height);
+            self.itemsRedefined(el);
         }
     }
 }
@@ -949,7 +977,8 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
         // body take the document's height, so they never stop it.
         if (heights and el.isRootContainer() == false) {
             const fixed = if (entry_) |entry| entry.fixedHeight() else false;
-            if (fixed or sm.memoizedHeightDeclared(el)) {
+            const by_content = if (entry_) |entry| entry.marks.sized_by_content else false;
+            if (fixed or (by_content == false and sm.memoizedHeightDeclared(el))) {
                 heights = false;
             }
         }
@@ -1137,6 +1166,8 @@ const Dropped = struct { widths: bool, heights: bool };
 fn dropLayout(self: *LayoutMemo, root: *Node, dropped: Dropped) void {
     const sm = self.styleManager();
     self.bottom_margin = null;
+    // The floats it holds were placed by their widths
+    self.flow_resume = null;
     var tw = TreeWalker.Full.Elements.init(root, .{});
     while (tw.next()) |el| {
         if (comptime lp.IS_TEST) {
