@@ -126,13 +126,16 @@ _open_popovers: std.ArrayList(*Element) = .empty,
 // Ordered stack of dialogs opened with showModal(), topmost last. Stands in
 // for the top layer and the close watchers those dialogs establish.
 _modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
-// Close watchers for open auto/hint popovers and modal dialogs, oldest first.
+// Close watchers for open auto/hint popovers and dialogs, oldest first.
 // Escape closes the last one, so a popover shown over a dialog wins and the
 // other way around.
 _close_watchers: std.ArrayList(*Element) = .empty,
 // Popover light dismiss remembers the popover under the pointerdown so the
 // matching pointerup can close what was pressed outside of.
 _popover_pointerdown_target: ?*Element = null,
+// The same for dialog light dismiss: the open dialog under the pointerdown,
+// null when outside all of them
+_dialog_pointerdown_target: ?*Element.Html.Dialog = null,
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
 // Incremented during custom element reactions when parsing. When > 0,
@@ -582,7 +585,7 @@ pub fn scrollSize(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
     const size = self.extent();
     const positioned = self.positionedScrollExtent(frame);
-    const viewport = frame.page.getViewport();
+    const viewport = frame.getViewport();
     return .{
         .width = @max(size.width, positioned.width, @as(f64, @floatFromInt(viewport.width))),
         .height = @max(size.height, positioned.height, @as(f64, @floatFromInt(viewport.height))),
@@ -1090,7 +1093,7 @@ fn elementFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) !?*Element {
 /// DocumentOrShadowRoot.elementFromPoint for `scope`, this document or one of
 /// its shadow roots.
 pub fn elementFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: *Frame) !?*Element {
-    const point = viewportPoint(x, y, frame) orelse return null;
+    const point = self.viewportPoint(x, y, frame) orelse return null;
     const hit = (try self.hitTest(point.x, point.y, frame)) orelse return null;
     return retarget(hit, scope);
 }
@@ -1098,8 +1101,8 @@ pub fn elementFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: 
 const ViewportPoint = struct { x: f64, y: f64 };
 
 // elementFromPoint/elementsFromPoint find nothing outside the viewport
-fn viewportPoint(x: f64, y: f64, frame: *Frame) ?ViewportPoint {
-    const viewport = frame.page.getViewport();
+fn viewportPoint(self: *const Document, x: f64, y: f64, frame: *Frame) ?ViewportPoint {
+    const viewport = (self._frame orelse frame).getViewport();
     const rx = @round(x);
     const ry = @round(y);
     const inside = rx >= 0 and ry >= 0 and
@@ -1484,7 +1487,7 @@ const HitLevel = struct {
             x += layout.marginOn(element, .left, owner);
         }
 
-        const placing = flowLevel(levels, index, owner);
+        const placing = flowLevel(levels, index);
         const level = &levels[placing];
         const parent = level.element orelse return x;
         x += level.content_left orelse blk: {
@@ -1526,16 +1529,12 @@ const HitLevel = struct {
 
     // The level whose children a child of the element at `index` sits among
     // (see StyleManager.Place)
-    fn flowLevel(levels: []const HitLevel, index: u32, owner: *Frame) u32 {
-        if (levels[index].facts.contents == false or levels[index].row) {
-            return index;
-        }
+    fn flowLevel(levels: []const HitLevel, index: u32) u32 {
         var i = index;
         while (levels[i].facts.contents) {
             i = levels[i].up;
         }
-        const box = levels[i].element orelse return index;
-        return if (owner._style_manager.childFlow(box) == .block) i else index;
+        return i;
     }
 
     fn leftOfLevel(levels: []HitLevel, index: u32, owner: *Frame, frame: *Frame) f64 {
@@ -1557,7 +1556,7 @@ fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *E
 /// hit and its flat-tree ancestors that can be hit, each retargeted against
 /// `scope` with repeats dropped, then the root element.
 pub fn elementsFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: *Frame) ![]const *Element {
-    const point = viewportPoint(x, y, frame) orelse return &.{};
+    const point = self.viewportPoint(x, y, frame) orelse return &.{};
     const hit = (try self.hitTest(point.x, point.y, frame)) orelse return &.{};
     const style_manager = &(self.asNode().ownerFrame(frame) orelse return &.{})._style_manager;
     var result: std.ArrayList(*Element) = .empty;
@@ -1983,6 +1982,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     self._modal_dialogs = .empty;
     self._close_watchers = .empty;
     self._popover_pointerdown_target = null;
+    self._dialog_pointerdown_target = null;
     self._style_sheets = null;
     self._implementation = null;
     self._ready_state = .loading;

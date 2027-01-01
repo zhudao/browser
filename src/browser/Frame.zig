@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const JS = @import("js/js.zig");
 const Mime = @import("Mime.zig");
 const Page = @import("Page.zig");
+const Viewport = @import("Viewport.zig");
 const PageGroup = @import("PageGroup.zig");
 const Factory = @import("Factory.zig");
 const Session = @import("Session.zig");
@@ -599,6 +600,13 @@ pub fn resetLocalArena(self: *Frame) void {
     self.main_js.env.resetLocalArena();
 }
 
+/// The viewport this frame's document lays out in: an iframe's is its
+/// content box.
+/// page.getViewport() is the top-level one, whatever the frame.
+pub fn getViewport(self: *Frame) Viewport {
+    return self._style_manager.getViewport();
+}
+
 pub fn viewportChanged(self: *Frame) void {
     self._style_manager.viewportChanged();
     observers.intersectionViewportMoved(self);
@@ -654,6 +662,14 @@ pub fn referrerSource(self: *const Frame) [:0]const u8 {
         // use the parents.
         frame = frame.parent orelse return frame.url;
     }
+    if (std.mem.startsWith(u8, frame.url, "http")) {
+        // While the frame loads, its url is already its destination's. Its
+        // document is still the initial about:blank, which has no referrer.
+        const origin = frame.origin orelse return "about:blank";
+        if (URL.isSameOrigin(frame.url, origin) == false) {
+            return "about:blank";
+        }
+    }
     return frame.url;
 }
 
@@ -703,8 +719,9 @@ pub fn headersForRequest(self: *Frame, transfer: *HttpClient.Transfer, opts: JS.
     const arena = transfer.arena.allocator();
     if (try referrer.compute(arena, self.referrer_policy, self.referrerSource(), transfer.req.url)) |ref| {
         try transfer.setHeader("Referer", ref, .{});
-        transfer.req.referrer_policy = self.referrer_policy;
     }
+    // Even without a Referer: the policy also applies to the Origin.
+    transfer.req.referrer_policy = self.referrer_policy;
 }
 
 pub fn getArena(self: *Frame, debug: []const u8) !*lp.Arena {
@@ -720,8 +737,8 @@ pub fn isCompletelyLoaded(self: *const Frame) bool {
     return self._load_state == .complete and self._load_event_in_progress == false;
 }
 
-// Not for access checks: a loading frame's `origin` is already its destination's,
-// while its document still has the previous one, `js.origin`.
+// Not for access checks: those compare `js.origin`, which document.domain
+// changes.
 fn sameOrigin(a: *const Frame, b: *const Frame) bool {
     const a_origin = a.origin orelse return false;
     const b_origin = b.origin orelse return false;
@@ -950,7 +967,8 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         break :blk try std.mem.concatWithSentinel(self.page_arena, u8, &.{ "http://", request_url }, 0);
     };
     self._requested_url = self.url;
-    self.origin = try URL.getOrigin(self.page_arena, self.url);
+    // `origin` stays the current document's until the response commits.
+    const target_origin = try URL.getOrigin(self.page_arena, self.url);
 
     self._navigated_options = .{
         .cdp_id = opts.cdp_id,
@@ -958,6 +976,8 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         .method = opts.method,
         .body = if (opts.body) |b| try self.page_arena.dupe(u8, b) else null,
         .header = if (opts.header) |h| try self.page_arena.dupeSentinel(u8, h, 0) else null,
+        .initiator_origin = if (opts.initiator_origin) |o| try self.page_arena.dupe(u8, o) else null,
+        .referrer_policy = opts.referrer_policy,
     };
 
     const transfer = try http_client.newRequest(.{
@@ -969,7 +989,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         // do, they probably don't want the cached version.
         .skip_cache = self.parent == null,
         .throttle = self.parent == null,
-        .origin = self.origin,
+        .origin = target_origin,
         .initiator_origin = opts.initiator_origin,
         // Our own url is already the destination, so our owner's site for
         // cookies would judge the request against itself.
@@ -998,8 +1018,9 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         if (opts.referer) |ref| {
             try transfer.setHeader("Referer", ref, .{});
             self._referrer = try self.page_arena.dupe(u8, ref);
-            transfer.req.referrer_policy = opts.referrer_policy;
         }
+        // Even without a Referer: the policy also applies to the Origin.
+        transfer.req.referrer_policy = opts.referrer_policy;
     }
 
     // A root navigation issued against a pending Page (i.e. one allocated by
@@ -1284,8 +1305,11 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     if (std.mem.startsWith(u8, referrer_source, "http")) {
         if (nav_opts.referer == null) {
             nav_opts.referer = try referrer.compute(arena.allocator(), originator.referrer_policy, referrer_source, resolved_url);
-            nav_opts.referrer_policy = originator.referrer_policy;
         }
+    }
+    // Even without a Referer: the policy also applies to the Origin.
+    if (nav_opts.referrer_policy == null) {
+        nav_opts.referrer_policy = originator.referrer_policy;
     }
     // A subframe navigation's SameSite initiator is the frame's whole ancestor
     // chain, not the document that triggered the navigation; the request gets
@@ -1662,6 +1686,12 @@ fn _documentIsLoaded(self: *Frame) !void {
     );
     perf.markNavigation(.dom_content_loaded_event_end);
 
+    // The parser and the deferred scripts are done: a browser would have the
+    // content on screen by now.
+    perf.addPaint() catch |err| {
+        log.err(.frame, "add paint", .{ .err = err, .type = self._type, .url = self.url });
+    };
+
     self._session.notification.dispatch(.frame_dom_content_loaded, &.{
         .req_id = self._req_id,
         .frame_id = self._frame_id,
@@ -1900,8 +1930,8 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
     if (std.mem.eql(u8, response_url, self.url) == false) {
         // would be different than self.url in the case of a redirect
         self.url = try self.page_arena.dupeSentinel(u8, response_url, 0);
-        self.origin = try URL.getOrigin(self.page_arena, self.url);
     }
+    self.origin = try URL.getOrigin(self.page_arena, self.url);
 
     if (self.parent != null and framing.allowed(self, transfer) == false) {
         log.debug(.frame, "x-frame-options blocked", .{ .url = self.url });
@@ -2461,6 +2491,7 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     errdefer session.removeNavigation(frame_id);
 
     // until the navigate commits, the iframe is about:blank and inherits the parent's origin
+    new_frame.origin = self.origin;
     try new_frame.js.setOrigin(self.origin);
 
     const delays_load = iframe.isLazyLoading() == false;
@@ -2611,6 +2642,9 @@ pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
     // this check lazily, per function invocation. But we don't have that in
     // place right now. So the best we can do is set the origin now, before the
     // async navigation completed.
+    if (std.mem.startsWith(u8, popup.url, "http")) {
+        popup.origin = try URL.getOrigin(popup.page_arena, popup.url);
+    }
     try popup.js.setOrigin(popup.origin);
 
     return popup;
@@ -3765,7 +3799,7 @@ pub fn attributeChange(self: *Frame, element: *Element, name: String, value: Str
         const old = if (old_value) |o| o.str() else null;
         popover.attributeChanged(element, old, value.str(), self);
     } else if (name.eql(comptime .wrap("style"))) {
-        element.noteInlineStyle(value.str());
+        element.noteInlineStyle(value.str(), self);
         self.styleAttributeChanged(element, value.str());
     } else if (name.eql(comptime .wrap("inert"))) {
         self.scheduleFocusFixup() catch |err| {
@@ -3935,8 +3969,8 @@ pub fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
 fn hasReadyWork(node: *Node) bool {
     const el = node.is(Element) orelse return false;
     return switch (el.getTag()) {
-        // base: its Build.connected
-        .script, .iframe, .meta, .link, .style, .base => true,
+        // base, dialog: their Build.connected
+        .script, .iframe, .meta, .link, .style, .base, .dialog => true,
         else => false,
     };
 }
@@ -3944,7 +3978,7 @@ fn hasReadyWork(node: *Node) bool {
 // A <meta> or <base> has no effect in a shadow tree.
 fn hasShadowReadyWork(el: *Element) bool {
     return switch (el.getTag()) {
-        .script, .iframe, .link, .style => true,
+        .script, .iframe, .link, .style, .dialog => true,
         else => false,
     };
 }
@@ -4200,6 +4234,18 @@ pub const NavigatedOpts = struct {
     // navigation's HTTP method — matches Chrome's F5 behavior on POST pages.
     body: ?[]const u8 = null,
     header: ?[:0]const u8 = null,
+    // Replayed with the method: the reload of a POST page sends the same Origin,
+    // which the policy can hide.
+    initiator_origin: ?[]const u8 = null,
+    referrer_policy: ?referrer.Policy = null,
+
+    // The initiator_origin for a reload, null when it doesn't replay a POST.
+    pub fn reloadInitiatorOrigin(self: *const NavigatedOpts) ?[]const u8 {
+        return switch (self.method) {
+            .GET, .HEAD => null,
+            else => self.initiator_origin,
+        };
+    }
 };
 
 const NavigationType = enum {
@@ -4478,6 +4524,10 @@ pub fn submitForm(self: *Frame, submitter_: ?*Element, form_: ?*Element.Html.For
 
     const is_post = std.mem.eql(u8, method, "post");
 
+    // The form's document starts the navigation, which isn't the calling one
+    // when a script submits a form of another same-origin window.
+    const form_frame = form_element.ownerFrame(self) orelse return;
+
     const arena = try self._session.getArena("submitForm");
     errdefer arena.release();
 
@@ -4536,9 +4586,9 @@ pub fn submitForm(self: *Frame, submitter_: ?*Element, form_: ?*Element.Html.For
     // no stray window.
     const target_frame = switch (target) {
         .frame => |f| f,
-        .blank => try (form_element.ownerFrame(self) orelse return).openBlankTarget(form_element, ""),
+        .blank => try form_frame.openBlankTarget(form_element, ""),
     };
-    return self.scheduleNavigationWithArena(arena, action, opts, .{ .form = target_frame });
+    return form_frame.scheduleNavigationWithArena(arena, action, opts, .{ .form = target_frame });
 }
 
 const testing = @import("../testing.zig");
