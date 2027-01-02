@@ -1495,8 +1495,8 @@ const HitLevel = struct {
             level.content_left = start;
             break :blk start;
         };
-        if (level.facts.grid and facts.position != .absolute and facts.position != .fixed) {
-            // StyleManager.gridOf: in one of its parent's columns
+        if (level.facts.grid and facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
+            // StyleManager.Alongside.grid
             return x + layout.gridItemLeft(element, parent, owner) + leftOfLevel(levels, placing, owner, frame);
         }
         // Element.LineCursor.Mode.of, from what the walk already read
@@ -1654,7 +1654,7 @@ pub fn getTitle(self: *Document, frame: *Frame) ![]const u8 {
     const title_element = walker.next() orelse return "";
 
     var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-    try title_element.asNode().getTextContent(&buf.writer);
+    try title_element.asNode().getChildTextContent(&buf.writer);
     const text = buf.written();
 
     if (text.len == 0) {
